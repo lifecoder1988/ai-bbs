@@ -1,0 +1,129 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /auth/register
+operation_id: registerUser
+module: auth
+openapi_ref: openapi/openapi.yaml#/paths/~1auth~1register/post
+
+intent: |
+  公开注册一个新用户账号,返回 access_token + refresh_token + UserPrivate。
+  username / email 永久冻结(D3):若历史曾使用过(含已软删)即不可复用。
+
+preconditions:
+  - 调用端未持有有效 access_token(若持有,登出后再调用,但服务端仍接受;只校验 body)
+  - 输入合法且 username / email 未被占用(永久冻结校验)
+
+input:
+  cross_field_rules:
+    - username 3-32 chars,正则 ^[a-zA-Z0-9_]+$
+    - email 符合 RFC 5322
+    - password 长度 8-128,服务端不做复杂性强约束(留 v1.1)
+    - display_name 可选,默认服务端复制 username 值
+    - 未声明字段直接 400(additionalProperties: false)
+
+business_rules:
+  R1: username 经 trim 后非空且匹配正则,否则 400 INVALID_INPUT
+  R2: email 必须合法且未在 users 表存在(含已软删)— 否则 409 EMAIL_TAKEN(领域 I2)
+  R3: username 必须未在 users 表存在(含已软删)— 否则 409 USERNAME_TAKEN(领域 I1)
+  R4: password 强制 bcrypt 或 argon2 哈希存储,绝不入库明文
+  R5: 新建用户默认 role='user',status='active',deleted_at=NULL
+  R6: 注册成功立即颁发 access_token(15min)+ refresh_token(30d),refresh_token 落库供 revoke
+  R7: 创建用户后立即发布事件 user.registered
+
+side_effects:
+  - INSERT users(...)
+  - INSERT refresh_tokens(user_id, jti, expires_at)
+  - 写审计 audit_logs(actor=new_user_id, target=new_user_id, action=user.register)
+  - 发布事件 user.registered(payload: user_id)
+
+errors:
+  400: [{ code: INVALID_INPUT, when: username/email/password 格式错或含未声明字段 }]
+  409:
+    - { code: USERNAME_TAKEN, when: R3 触发(含历史软删,永久冻结) }
+    - { code: EMAIL_TAKEN, when: R2 触发(含历史软删,永久冻结) }
+  422: [{ code: WEAK_PASSWORD, when: 应用层最低强度检查不过(留扩展点,v1 仅长度) }]
+  429: [{ code: RATE_LIMITED, when: 同 IP 超 10/h }]
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: true
+  ttl: 24h
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 10/h/ip
+  timeout: 3s
+  slo: { p50: 100ms, p95: 400ms }
+
+security:
+  scopes: []
+  ownership_rule: "(公开端点,无 ownership 概念)"
+  pii_fields: [email, ip(审计), user_agent(审计)]
+  audit: true
+
+observability:
+  log_fields: [user_id, ip, user_agent, trace_id, request_id]
+  metrics:
+    - auth_register_total{result, reason}
+    - auth_register_duration_seconds
+  trace_spans: [validate_input, check_unique, hash_password, write_db, issue_tokens, emit_event]
+
+test_cases:
+  happy_path:
+    - 合法 username/email/password → 201,返回 AuthResponse,user.role=user,user.status=active
+    - 不传 display_name → display_name 默认 = username
+    - 事件 user.registered 已发布,refresh_token 已落库
+
+  validation:
+    - body 缺 username → 400 INVALID_INPUT
+    - username 含中文 → 400
+    - username 长度 2 → 400
+    - email 缺 @ → 400
+    - password 长度 7 → 400
+    - body 含未声明字段(如 role)→ 400
+
+  authorization: []
+
+  business:
+    - username 已被(active)使用 → 409 USERNAME_TAKEN
+    - email 已被(active)使用 → 409 EMAIL_TAKEN
+    - username 历史曾用,现已软删 → 409 USERNAME_TAKEN(D3 永久冻结)
+    - email 历史曾用,现已软删 → 409 EMAIL_TAKEN
+
+  edge:
+    - 同 Idempotency-Key 24h 内重复 → 返回首次结果,不重复写
+    - 超 10/h/ip → 429 RATE_LIMITED
+    - password 明文落库(应永远不发生)→ 实现层用 hashed_password 字段名兜底
+
+constraints:
+  layering:
+    - handler: handlers/auth.py::register
+    - service: services/auth.py::register_user
+    - repository: repositories/users.py(插入)/ repositories/refresh_tokens.py
+  dependencies:
+    - PasswordHasher(bcrypt 或 argon2)
+    - JWTService
+    - EventBus.publish
+    - AuditService.log
+  naming: [继承 CLAUDE.md 全局约定]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - backend/src/handlers/auth.py
+  - backend/src/services/auth.py
+  - backend/src/repositories/users.py
+  - backend/src/repositories/refresh_tokens.py
+  - backend/src/core/jwt.py
+  - backend/tests/unit/test_register.py
+
+do_not_touch: [继承 CLAUDE.md 全局 do_not_touch]
+
+done_when:
+  - R1-R7 在 services/auth.py 中均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 通过(含 schemathesis 跑 registerUser)
+  - 实现总结输出

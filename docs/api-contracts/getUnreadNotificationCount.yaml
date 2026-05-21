@@ -1,0 +1,83 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /notifications/unread-count
+operation_id: getUnreadNotificationCount
+module: notifications
+openapi_ref: openapi/openapi.yaml#/paths/~1notifications~1unread-count/get
+
+intent: |
+  当前用户未读通知数,用于顶栏角标。响应极简:{ unread_count: int }。
+
+preconditions:
+  - actor 持有有效 access_token
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: 仅返回 recipient_id = actor.id AND read_at IS NULL 的计数
+  R2: 大量未读时可能返回上限值(例:99+);v1 提案不截断,前端展示时自行处理 "99+" 化展示
+  R3: 应用层可加短期(5s)缓存优化(eventual consistency 可接受)
+
+side_effects: []
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/user
+  timeout: 1s
+  slo: { p50: 15ms, p95: 60ms }
+
+security:
+  scopes: []
+  ownership_rule: actor.id == notification.recipient_id(强制)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [actor_id, unread_count, trace_id, request_id]
+  metrics: [notifications_unread_count_total]
+  trace_spans: [count_query]
+
+test_cases:
+  happy_path:
+    - 有未读 → 200,unread_count = 实际数
+    - 无未读 → 200,unread_count = 0
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+
+  business: []
+
+  edge:
+    - 高频调用(轮询)→ 由 rate_limit + 缓存兜底
+
+constraints:
+  layering:
+    - handler: handlers/notifications.py::unread_count
+    - service: services/notifications.py::get_unread_count
+    - repository: repositories/notifications.py
+  dependencies: [可选 Cache]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/notification.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R3 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

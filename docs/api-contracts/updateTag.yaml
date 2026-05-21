@@ -1,0 +1,100 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: PATCH /tags/{id}
+operation_id: updateTag
+module: tags
+openapi_ref: openapi/openapi.yaml#/paths/~1tags~1{id}/patch
+
+intent: |
+  Mod/admin 修改 tag name / description。slug 不可改(避免歧义,领域 tag.md BR2)。
+
+preconditions:
+  - actor.role IN ('moderator','admin')
+  - tag.deleted_at IS NULL
+
+input:
+  cross_field_rules:
+    - 至少 1 字段(minProperties: 1)
+    - name 1-50(若提供)
+    - description ≤ 200,允许 null
+    - 未声明字段 400(尤其拒绝 slug / usage_count / created_by)
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403 FORBIDDEN(领域 tag BR2)
+  R2: tag.deleted_at IS NULL → 否则 404 TAG_NOT_FOUND
+  R3: slug / usage_count / created_by 不可改(由 schema 拒收)
+  R4: 写入 updated_at = now()
+
+side_effects:
+  - UPDATE tags SET ... WHERE id=$tag_id AND deleted_at IS NULL
+  - 写审计 audit_logs(action=tag.update, changed_fields=[...])
+  - 发布事件 tag.updated
+
+errors:
+  400: [{ code: INVALID_INPUT, when: 空 body / 含未声明字段 / 格式错 }]
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: TAG_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [tags:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, tag_id, changed_fields, trace_id, request_id]
+  metrics: [tags_update_total{result}]
+  trace_spans: [check_role, update, emit]
+
+test_cases:
+  happy_path:
+    - moderator 改 name → 200
+    - admin 改 name + description → 200
+    - description 设为 null → 200
+
+  validation:
+    - body 空 → 400
+    - body 含 slug → 400
+    - name 长度 51 → 400
+
+  authorization:
+    - 普通 user → 403
+    - 无 token → 401
+
+  business:
+    - tag 软删 → 404
+    - tag 不存在 → 404
+
+  edge: []
+
+constraints:
+  layering:
+    - handler: handlers/tags.py::update_tag
+    - service: services/tags.py::update_tag
+    - repository: repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

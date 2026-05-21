@@ -1,0 +1,92 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /posts/{id}
+operation_id: getPost
+module: posts
+openapi_ref: openapi/openapi.yaml#/paths/~1posts~1{id}/get
+
+intent: |
+  公开端点。单条 Post 定位读取(用于深链)。
+  hidden / 软删的 Post:对非 author/mod/admin 返回 placeholder(body 占位)。
+  所在 thread 不可见时(draft/hidden 非 author/mod/admin)整体 404。
+
+preconditions: []
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: post 必须存在 → 否则 404 POST_NOT_FOUND
+  R2: 取 post.thread,若 thread.deleted_at IS NOT NULL → 404
+  R3: thread.status='draft' 或 'hidden' 且 actor 非 author/mod/admin → 404(隐藏存在性)
+  R4: 若 post.status='hidden' OR post.deleted_at IS NOT NULL 且 actor 非 post.author/mod/admin:body 占位"[已隐藏]" / "[已删除]"(保留元信息)
+  R5: 嵌入 author = UserPublic;parent_preview(若可读)
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: id 非 uuid }]
+  404: [{ code: POST_NOT_FOUND, when: R1/R2/R3 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点 + placeholder 感知)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [post_id, thread_id, actor_id, masked, trace_id, request_id]
+  metrics: [posts_get_total{result, masked}]
+  trace_spans: [fetch_post, fetch_thread, check_visibility, mask_if_needed]
+
+test_cases:
+  happy_path:
+    - 匿名访问 visible post → 200,完整 body
+    - moderator 访问 hidden post → 200,真实 body
+    - 普通 user 访问他人 hidden post → 200,body 占位"[已隐藏]"
+
+  validation:
+    - id 非 uuid → 400
+
+  authorization: []
+
+  business:
+    - post 不存在 → 404
+    - post 所属 thread 软删 → 404
+    - post 所属 thread 是 draft,匿名访问 → 404(R3)
+    - post 软删 + 匿名访问 → 200,body="[已删除]"
+
+  edge:
+    - parent_post 已软删 → parent_preview body="[已删除]"
+
+constraints:
+  layering:
+    - handler: handlers/posts.py::get_post
+    - service: services/posts.py::get_post
+    - repository: repositories/posts.py / repositories/threads.py / repositories/users.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/post.md
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

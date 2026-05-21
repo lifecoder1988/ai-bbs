@@ -1,0 +1,104 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /threads/{id}/lock
+operation_id: lockThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1lock/post
+
+intent: |
+  Mod/admin 锁定主题帖(open → locked)。锁定后不可发新 Post(领域 thread I1)。
+  作者本人不能锁定自己的帖(避免误用)。可在 body 中带 reason 用于审计与通知。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - thread.deleted_at IS NULL
+  - thread.status IN ('open', 'locked')
+
+input:
+  cross_field_rules:
+    - reason 可选,≤ 500 chars
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403 FORBIDDEN(thread.md I7)
+  R2: thread.deleted_at IS NULL → 否则 404
+  R3: thread.status='open' → 切换到 'locked'
+  R4: thread.status='locked' → 幂等
+  R5: thread.status IN ('draft','hidden') → 422 ILLEGAL_STATE_TRANSITION(需先 publish / unhide)
+  R6: 切换成功后触发 Notification(type='thread_locked', recipient=thread.created_by, actor=actor.id)— 领域 thread.md BR4
+
+side_effects:
+  - UPDATE threads SET status='locked', updated_at=now() WHERE id=$thread_id AND status='open'
+  - 仅在变化时:写审计 audit_logs(action=thread.lock, details={reason})
+  - 仅在变化时:发布事件 thread.status_changed(from=open, to=locked)
+  - 仅在变化时:产生 Notification(type=thread_locked,见 notification.md I6 去重)
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+  422: [{ code: ILLEGAL_STATE_TRANSITION, when: R5 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 40ms, p95: 150ms }
+
+security:
+  scopes: [threads:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: [reason]
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, reason, was_changed, trace_id, request_id]
+  metrics: [threads_lock_total{result, was_changed}]
+  trace_spans: [check_role, transition, notify, emit]
+
+test_cases:
+  happy_path:
+    - moderator 锁定 open thread → 200,status=locked,作者收到 Notification thread_locked
+    - 重复 lock 已 locked thread → 200,无副作用(R4 幂等),Notification 不重发(I6)
+
+  validation:
+    - reason 长度 501 → 400
+
+  authorization:
+    - 无 token → 401
+    - 普通 user(非 author)→ 403(R1)
+    - author 自己 lock → 403(R1,即使是 author 也需 mod/admin role)
+
+  business:
+    - draft thread → 422
+    - hidden thread → 422
+    - 软删 thread → 404
+
+  edge:
+    - 同 thread 并发 lock 2 次 → 仅一次触发 Notification
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::lock_thread
+    - service: services/threads.py::lock_thread
+    - repository: repositories/threads.py
+  dependencies: [NotificationService]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+  - docs/domain/notification.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R6 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

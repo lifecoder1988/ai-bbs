@@ -1,0 +1,1615 @@
+openapi: 3.1.0
+info:
+  title: BBS API
+  version: 1.0.0
+  description: |
+    BBS(论坛)主契约。由 api-design skill 维护,api-implement 实现,前端通过代码生成消费。
+
+    - 错误信封统一:components.schemas.ErrorEnvelope
+    - 鉴权:Bearer access_token(JWT, 15min);refresh via refreshToken endpoint
+    - 命名:request/response body 与 query param 均 snake_case(D5)
+    - 分页:cursor-based,limit 默认 20 上限 50(D2)
+    - 软删:DELETE 返回 200 + 资源(D8)
+    - 状态切换:RPC 风格独立 POST(D1)
+    - 路径前缀:/api/v1/(由 servers.url 提供;此处 paths 不含前缀)
+
+servers:
+  - url: https://api.example.com/api/v1
+    description: Production
+  - url: http://localhost:8000/api/v1
+    description: Local
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: auth
+    description: 注册 / 登录 / Token 刷新
+  - name: users
+    description: 用户资料与运营
+  - name: boards
+    description: 版块
+  - name: threads
+    description: 主题帖
+  - name: posts
+    description: 回帖
+  - name: tags
+    description: 标签
+  - name: notifications
+    description: 站内通知
+  - name: system
+    description: 健康检查等
+
+# ============================================================
+# Paths
+# ============================================================
+paths:
+
+  # ----- system / health -----
+  /healthz:
+    get:
+      operationId: getServerHealth
+      summary: 服务健康检查
+      tags: [system]
+      security: []
+      responses:
+        '200':
+          description: 健康
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version]
+                properties:
+                  status: { type: string, enum: [ok], example: ok }
+                  version: { type: string, example: 1.0.0 }
+                  time: { type: string, format: date-time }
+
+  # ============================================================
+  # auth
+  # ============================================================
+  /auth/register:
+    post:
+      operationId: registerUser
+      summary: 用户注册
+      tags: [auth]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: 注册成功,返回当前用户与 token 对
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409':
+          description: username 或 email 已被占用(含历史软删,永久冻结)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: USERNAME_TAKEN, message: Username already in use }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/login:
+    post:
+      operationId: loginUser
+      summary: 用户登录
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: 凭证不正确
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: INVALID_CREDENTIALS, message: Invalid username or password }
+        '403':
+          description: 账号被禁用或软删
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: ACCOUNT_DISABLED, message: Account is suspended or banned }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /auth/refresh:
+    post:
+      operationId: refreshToken
+      summary: 用 refresh_token 续 access_token,并轮换 refresh_token
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: 续期成功(新 access_token + 新 refresh_token,旧 refresh_token 已吊销)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenPair' }
+        '401':
+          description: refresh_token 无效 / 已吊销 / 已过期
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: INVALID_REFRESH_TOKEN, message: Refresh token invalid }
+
+  /auth/logout:
+    post:
+      operationId: logoutUser
+      summary: 注销当前 session(吊销持有的 refresh_token)
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '204':
+          description: 已注销
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ============================================================
+  # users
+  # ============================================================
+  /users/me:
+    get:
+      operationId: getMe
+      summary: 获取当前登录用户(含私有字段)
+      tags: [users]
+      responses:
+        '200':
+          description: 当前用户
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserPrivate' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      operationId: updateMe
+      summary: 更新自己的资料(display_name / avatar_url / bio)
+      tags: [users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMeRequest' }
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserPrivate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      operationId: deleteMe
+      summary: 自助注销账号(软删)
+      tags: [users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password:
+                  type: string
+                  description: 二次确认密码,通过后软删
+      responses:
+        '200':
+          description: 已注销,返回已软删的用户摘要
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserPrivate' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: 密码错误或最后一个 active admin 不可注销
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /users:
+    get:
+      operationId: userMentionLookup
+      summary: '@mention 自动补全:按 username 前缀模糊查活跃用户'
+      tags: [users]
+      security: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 32 }
+          description: username 前缀(应用层用 ILIKE)
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 10, default: 10 }
+      responses:
+        '200':
+          description: 候选用户列表(无分页,上限 limit)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/UserPublic' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /users/{username}:
+    get:
+      operationId: getUserByUsername
+      summary: 按 username 获取公开主页
+      tags: [users]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/UsernamePath'
+      responses:
+        '200':
+          description: 用户公开主页
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserPublic' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /users/{username}/threads:
+    get:
+      operationId: listUserThreads
+      summary: 列出某 user 公开发布的主题(他人主页"TA 的主题"用)
+      tags: [users, threads]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/UsernamePath'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 分页 ThreadSummary 列表(仅 status=open|locked,排除 draft / hidden / 软删)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedResponse'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/ThreadSummary' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/users/{id}/status:
+    put:
+      operationId: setUserStatus
+      summary: 改变用户账号状态(mod/admin)
+      tags: [users]
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [active, suspended, banned] }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserPublic' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /admin/users/{id}/role:
+    put:
+      operationId: setUserRole
+      summary: 升降用户角色(admin only)
+      tags: [users]
+      parameters:
+        - $ref: '#/components/parameters/UserIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [user, moderator, admin] }
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserPublic' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: 违反 I6(最后一个 admin 不可被降级)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: LAST_ADMIN_PROTECTED, message: Cannot demote the last admin }
+
+  # ============================================================
+  # boards
+  # ============================================================
+  /boards:
+    get:
+      operationId: listBoards
+      summary: 列出全部活跃版块(不分页)
+      tags: [boards]
+      security: []
+      parameters:
+        - name: include_archived
+          in: query
+          schema: { type: boolean, default: false }
+          description: 包含归档(仅 mod/admin 有效;普通用户传 true 也忽略)
+      responses:
+        '200':
+          description: Board 列表,按 sort_order 升序
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Board' }
+    post:
+      operationId: createBoard
+      summary: 创建版块(admin only)
+      tags: [boards]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateBoardRequest' }
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Board' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: slug 已被占用(含已软删,永久冻结)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: BOARD_SLUG_TAKEN, message: Slug already in use }
+
+  /boards/{slug}:
+    get:
+      operationId: getBoard
+      summary: 按 slug 取版块详情
+      tags: [boards]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/BoardSlugPath'
+      responses:
+        '200':
+          description: Board 详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Board' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /boards/{id}:
+    patch:
+      operationId: updateBoard
+      summary: 更新版块(mod/admin)
+      tags: [boards]
+      parameters:
+        - $ref: '#/components/parameters/BoardIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateBoardRequest' }
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Board' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteBoard
+      summary: 软删版块(admin only)
+      tags: [boards]
+      parameters:
+        - $ref: '#/components/parameters/BoardIdPath'
+      responses:
+        '200':
+          description: 已软删
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Board' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /boards/{id}/archive:
+    post:
+      operationId: archiveBoard
+      summary: 归档版块(mod/admin)
+      tags: [boards]
+      parameters:
+        - $ref: '#/components/parameters/BoardIdPath'
+      responses:
+        '200':
+          description: 已归档(若已归档则幂等返回当前态)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Board' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /boards/{id}/unarchive:
+    post:
+      operationId: unarchiveBoard
+      summary: 取消归档(mod/admin)
+      tags: [boards]
+      parameters:
+        - $ref: '#/components/parameters/BoardIdPath'
+      responses:
+        '200':
+          description: 已取消归档
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Board' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================================================
+  # threads
+  # ============================================================
+  /boards/{slug}/threads:
+    post:
+      operationId: createThread
+      summary: 在版块下创建主题帖(可指定 status=draft|open)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/BoardSlugPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateThreadRequest' }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: 用户被禁言或版块归档不可发帖
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+    get:
+      operationId: listBoardThreads
+      summary: 版块帖列表(排除 draft 与 hidden,is_pinned 置顶)
+      tags: [threads]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/BoardSlugPath'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: tag
+          in: query
+          schema: { type: string }
+          description: 按 tag.slug 过滤
+      responses:
+        '200':
+          description: 分页 Thread 摘要列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedResponse'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/ThreadSummary' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /threads/{id}:
+    get:
+      operationId: getThread
+      summary: 主题帖详情(含 author / tags 嵌入;异步 view_count+1)
+      tags: [threads]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: Thread 详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '404':
+          description: 不存在 / 已软删 / draft 但非 author/mod/admin(D10:404 隐藏存在性)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    patch:
+      operationId: updateThread
+      summary: 更新主题帖 title/body(author 或 mod/admin)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateThreadRequest' }
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteThread
+      summary: 软删主题帖(author 或 mod/admin)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: 已软删
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /threads/{id}/publish:
+    post:
+      operationId: publishThread
+      summary: 发布 draft thread(单向,author 触发)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: 已发布(已 open 时幂等返回 200 + 当前态)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: 非法状态切换(如 hidden 不可直接 publish)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: ILLEGAL_STATE_TRANSITION, message: Cannot publish from current status }
+
+  /threads/{id}/lock:
+    post:
+      operationId: lockThread
+      summary: 锁定主题帖(mod/admin;open → locked)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: 已锁定(若已锁定则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /threads/{id}/unlock:
+    post:
+      operationId: unlockThread
+      summary: 解锁主题帖(mod/admin;locked → open)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: 已解锁(若已 open 则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /threads/{id}/hide:
+    post:
+      operationId: hideThread
+      summary: 隐藏主题帖(author 或 mod/admin)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: 已隐藏
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /threads/{id}/unhide:
+    post:
+      operationId: unhideThread
+      summary: 取消隐藏(mod/admin;hidden → open)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: 已取消隐藏
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /threads/{id}/pin:
+    post:
+      operationId: pinThread
+      summary: 置顶主题帖(mod/admin;is_pinned=true,仅 status=open 可置顶)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: 已置顶(已置顶则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /threads/{id}/unpin:
+    post:
+      operationId: unpinThread
+      summary: 取消置顶(mod/admin)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      responses:
+        '200':
+          description: 已取消置顶(已 false 则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /users/me/threads:
+    get:
+      operationId: listMyThreads
+      summary: 列出我的主题帖(含 draft;按 status 可选过滤)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: status
+          in: query
+          schema: { type: string, enum: [draft, open, locked, hidden] }
+      responses:
+        '200':
+          description: 分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedResponse'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/ThreadSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /threads/{id}/tags:
+    post:
+      operationId: attachThreadTag
+      summary: 给主题帖加 1 个 tag(author 或 mod/admin;上限 5)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tag_id]
+              properties:
+                tag_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 已挂上(已存在则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: tag 数量超 5 / tag 已软删
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /threads/{id}/tags/{tag_id}:
+    delete:
+      operationId: detachThreadTag
+      summary: 从主题帖移除 tag(author 或 mod/admin)
+      tags: [threads]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+        - name: tag_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 已移除(若未挂则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================================================
+  # posts
+  # ============================================================
+  /threads/{id}/posts:
+    post:
+      operationId: createPost
+      summary: 回帖(thread.status 必须为 open)
+      tags: [posts]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePostRequest' }
+      responses:
+        '201':
+          description: 回帖创建成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: 用户被禁言 / thread locked or draft / 无权访问 hidden thread
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+    get:
+      operationId: listThreadPosts
+      summary: 列出 thread 下回帖(按 created_at 升序,分页)
+      tags: [posts]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 分页结果。对普通用户:hidden / 软删的 Post 以 placeholder 形式返回(body 为 "[已隐藏]" / "[已删除]");对 author/mod/admin:返回真实内容
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedResponse'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Post' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /posts/{id}:
+    get:
+      operationId: getPost
+      summary: 单条回帖(用于深链定位)
+      tags: [posts]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/PostIdPath'
+      responses:
+        '200':
+          description: Post 详情(hidden/软删对非授权者返回 placeholder)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: updatePost
+      summary: 编辑回帖 body(仅 author)
+      tags: [posts]
+      parameters:
+        - $ref: '#/components/parameters/PostIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 20000 }
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deletePost
+      summary: 软删回帖(author 或 mod/admin)
+      tags: [posts]
+      parameters:
+        - $ref: '#/components/parameters/PostIdPath'
+      responses:
+        '200':
+          description: 已软删
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /posts/{id}/hide:
+    post:
+      operationId: hidePost
+      summary: 隐藏回帖(author 或 mod/admin)
+      tags: [posts]
+      parameters:
+        - $ref: '#/components/parameters/PostIdPath'
+      responses:
+        '200':
+          description: 已隐藏(已 hidden 则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /posts/{id}/unhide:
+    post:
+      operationId: unhidePost
+      summary: 取消隐藏(mod/admin)
+      tags: [posts]
+      parameters:
+        - $ref: '#/components/parameters/PostIdPath'
+      responses:
+        '200':
+          description: 已取消隐藏
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================================================
+  # tags
+  # ============================================================
+  /tags:
+    get:
+      operationId: listTags
+      summary: 标签列表(默认按 usage_count 倒序)
+      tags: [tags]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: sort
+          in: query
+          schema: { type: string, enum: [usage_count, created_at, name], default: usage_count }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 32 }
+          description: 按 name/slug 模糊匹配
+      responses:
+        '200':
+          description: 分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedResponse'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Tag' }
+    post:
+      operationId: createTag
+      summary: 创建标签(任意 active user)
+      tags: [tags]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTagRequest' }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tag' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: slug 已被占用(tag 采用 partial UNIQUE WHERE deleted_at IS NULL;软删后可复用)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              example:
+                error: { code: TAG_SLUG_TAKEN, message: Tag slug already in use }
+
+  /tags/{slug}:
+    get:
+      operationId: getTag
+      summary: 按 slug 取标签详情
+      tags: [tags]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TagSlugPath'
+      responses:
+        '200':
+          description: Tag 详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tag' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /tags/{id}:
+    patch:
+      operationId: updateTag
+      summary: 改 name/description(mod/admin;slug 不可改)
+      tags: [tags]
+      parameters:
+        - $ref: '#/components/parameters/TagIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateTagRequest' }
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tag' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteTag
+      summary: 软删标签(mod/admin)
+      tags: [tags]
+      parameters:
+        - $ref: '#/components/parameters/TagIdPath'
+      responses:
+        '200':
+          description: 已软删
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tag' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /tags/{slug}/threads:
+    get:
+      operationId: listTagThreads
+      summary: 列出挂该 tag 的 Thread
+      tags: [tags]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TagSlugPath'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 分页 Thread 摘要(排除 draft/hidden/软删)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedResponse'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/ThreadSummary' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ============================================================
+  # notifications
+  # ============================================================
+  /notifications:
+    get:
+      operationId: listNotifications
+      summary: 我的通知收件箱(未读优先,按 created_at desc)
+      tags: [notifications]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: only_unread
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: 分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PaginatedResponse'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Notification' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /notifications/unread-count:
+    get:
+      operationId: getUnreadNotificationCount
+      summary: 当前用户未读通知数(顶栏角标)
+      tags: [notifications]
+      responses:
+        '200':
+          description: 计数
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [unread_count]
+                properties:
+                  unread_count: { type: integer, minimum: 0 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /notifications/{id}/read:
+    post:
+      operationId: markNotificationRead
+      summary: 标记单条通知已读(必须是收件人)
+      tags: [notifications]
+      parameters:
+        - $ref: '#/components/parameters/NotificationIdPath'
+      responses:
+        '200':
+          description: 已读(若已读则幂等)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Notification' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /notifications/read-all:
+    post:
+      operationId: markAllNotificationsRead
+      summary: 一键全部已读(当前用户)
+      tags: [notifications]
+      responses:
+        '200':
+          description: 已标记
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [marked_count]
+                properties:
+                  marked_count: { type: integer, minimum: 0 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+# ============================================================
+# Components
+# ============================================================
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  # ----- 通用错误信封 -----
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: 稳定错误码 UPPER_SNAKE_CASE
+              example: THREAD_NOT_FOUND
+            message: { type: string }
+            details:
+              type: object
+              additionalProperties: true
+            trace_id: { type: string }
+
+    # ----- 分页 -----
+    PaginatedResponse:
+      type: object
+      required: [items, pagination]
+      properties:
+        items: { type: array, items: {} }
+        pagination:
+          type: object
+          required: [next_cursor, has_more]
+          properties:
+            next_cursor: { type: string, nullable: true }
+            has_more: { type: boolean }
+
+    # ----- Auth -----
+    TokenPair:
+      type: object
+      required: [access_token, refresh_token, expires_in, token_type]
+      properties:
+        access_token: { type: string, description: JWT;15min }
+        refresh_token: { type: string, description: 30d;每次 refresh 轮换 }
+        expires_in: { type: integer, description: access_token 剩余秒数, example: 900 }
+        token_type: { type: string, enum: [Bearer] }
+
+    AuthResponse:
+      type: object
+      required: [user, tokens]
+      properties:
+        user: { $ref: '#/components/schemas/UserPrivate' }
+        tokens: { $ref: '#/components/schemas/TokenPair' }
+
+    RegisterRequest:
+      type: object
+      required: [username, email, password]
+      additionalProperties: false
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 32
+          pattern: '^[a-zA-Z0-9_]+$'
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8, maxLength: 128 }
+        display_name: { type: string, minLength: 1, maxLength: 50 }
+
+    LoginRequest:
+      type: object
+      required: [identifier, password]
+      additionalProperties: false
+      properties:
+        identifier:
+          type: string
+          description: username 或 email
+        password: { type: string }
+
+    # ----- User schemas -----
+    UserPublic:
+      type: object
+      required: [id, username, display_name, role, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        display_name: { type: string }
+        avatar_url: { type: string, nullable: true }
+        bio: { type: string, nullable: true }
+        role: { type: string, enum: [user, moderator, admin] }
+        created_at: { type: string, format: date-time }
+
+    UserPrivate:
+      allOf:
+        - $ref: '#/components/schemas/UserPublic'
+        - type: object
+          required: [email, status, updated_at]
+          properties:
+            email: { type: string, format: email }
+            status: { type: string, enum: [active, suspended, banned] }
+            last_login_at: { type: string, format: date-time, nullable: true }
+            updated_at: { type: string, format: date-time }
+            deleted_at: { type: string, format: date-time, nullable: true }
+
+    UpdateMeRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        display_name: { type: string, minLength: 1, maxLength: 50 }
+        avatar_url: { type: string, maxLength: 500, nullable: true }
+        bio: { type: string, maxLength: 500, nullable: true }
+
+    # ----- Board schemas -----
+    Board:
+      type: object
+      required: [id, slug, name, sort_order, is_archived, thread_count, created_at, updated_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string, pattern: '^[a-z0-9-]+$', minLength: 3, maxLength: 32 }
+        name: { type: string, minLength: 1, maxLength: 50 }
+        description: { type: string, nullable: true, maxLength: 500 }
+        sort_order: { type: integer }
+        is_archived: { type: boolean }
+        thread_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        created_by: { type: string, format: uuid }
+        deleted_at: { type: string, format: date-time, nullable: true }
+
+    CreateBoardRequest:
+      type: object
+      required: [slug, name]
+      additionalProperties: false
+      properties:
+        slug: { type: string, pattern: '^[a-z0-9-]+$', minLength: 3, maxLength: 32 }
+        name: { type: string, minLength: 1, maxLength: 50 }
+        description: { type: string, maxLength: 500 }
+        sort_order: { type: integer, default: 0 }
+
+    UpdateBoardRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 50 }
+        description: { type: string, nullable: true, maxLength: 500 }
+        sort_order: { type: integer }
+
+    # ----- Thread schemas -----
+    ThreadSummary:
+      type: object
+      required: [id, board_id, title, status, is_pinned, post_count, view_count, created_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        board_id: { type: string, format: uuid }
+        title: { type: string }
+        status: { type: string, enum: [draft, open, locked, hidden] }
+        is_pinned: { type: boolean }
+        post_count: { type: integer, minimum: 0 }
+        view_count: { type: integer, minimum: 0 }
+        last_post_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string, format: uuid }
+        author: { $ref: '#/components/schemas/UserPublic' }
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/Tag' }
+
+    Thread:
+      allOf:
+        - $ref: '#/components/schemas/ThreadSummary'
+        - type: object
+          required: [body, updated_at]
+          properties:
+            body: { type: string }
+            updated_at: { type: string, format: date-time }
+            deleted_at: { type: string, format: date-time, nullable: true }
+
+    CreateThreadRequest:
+      type: object
+      required: [title, body]
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        body: { type: string, minLength: 1, maxLength: 50000 }
+        status: { type: string, enum: [draft, open], default: open }
+        tag_ids:
+          type: array
+          items: { type: string, format: uuid }
+          maxItems: 5
+          description: 可选,创建时同步挂上的 tag
+
+    UpdateThreadRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        body: { type: string, minLength: 1, maxLength: 50000 }
+
+    # ----- Post schemas -----
+    Post:
+      type: object
+      required: [id, thread_id, body, status, created_at, updated_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        thread_id: { type: string, format: uuid }
+        parent_post_id: { type: string, format: uuid, nullable: true }
+        body: { type: string }
+        status: { type: string, enum: [visible, hidden] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        created_by: { type: string, format: uuid }
+        deleted_at: { type: string, format: date-time, nullable: true }
+        author: { $ref: '#/components/schemas/UserPublic' }
+        parent_preview:
+          description: 引用对象的摘要(可能为 placeholder 若 parent 被隐藏 / 软删)。author 字段嵌入避免前端再调一次 GET /users/{id}。
+          type: object
+          nullable: true
+          properties:
+            id: { type: string, format: uuid }
+            body: { type: string }
+            created_by: { type: string, format: uuid }
+            author:
+              $ref: '#/components/schemas/UserPublic'
+
+    CreatePostRequest:
+      type: object
+      required: [body]
+      additionalProperties: false
+      properties:
+        body: { type: string, minLength: 1, maxLength: 20000 }
+        parent_post_id: { type: string, format: uuid, nullable: true }
+
+    # ----- Tag schemas -----
+    Tag:
+      type: object
+      required: [id, slug, name, usage_count, created_at, updated_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string, pattern: '^[a-z0-9-]+$', minLength: 2, maxLength: 32 }
+        name: { type: string, minLength: 1, maxLength: 50 }
+        description: { type: string, nullable: true, maxLength: 200 }
+        usage_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        created_by: { type: string, format: uuid }
+        deleted_at: { type: string, format: date-time, nullable: true }
+
+    CreateTagRequest:
+      type: object
+      required: [slug, name]
+      additionalProperties: false
+      properties:
+        slug: { type: string, pattern: '^[a-z0-9-]+$', minLength: 2, maxLength: 32 }
+        name: { type: string, minLength: 1, maxLength: 50 }
+        description: { type: string, maxLength: 200 }
+
+    UpdateTagRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 50 }
+        description: { type: string, nullable: true, maxLength: 200 }
+
+    # ----- Notification -----
+    Notification:
+      type: object
+      required: [id, recipient_id, type, target_type, payload, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        recipient_id: { type: string, format: uuid }
+        actor_id: { type: string, format: uuid, nullable: true }
+        type:
+          type: string
+          enum: [thread_reply, post_reply, mention, thread_locked, thread_hidden, board_archived, system]
+        target_type:
+          type: string
+          enum: [thread, post, board, user, system]
+        target_id: { type: string, format: uuid, nullable: true }
+        payload:
+          type: object
+          additionalProperties: true
+          description: 渲染所需冗余字段(actor_username / thread_title 摘要 / board_name 等)
+        read_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        actor: { $ref: '#/components/schemas/UserPublic' }
+
+  # ----- 通用 response 引用 -----
+  responses:
+    Unauthorized:
+      description: 未认证
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          example:
+            error: { code: UNAUTHENTICATED, message: Missing or invalid token }
+
+    Forbidden:
+      description: 无权限
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          example:
+            error: { code: FORBIDDEN, message: Not allowed to perform this action }
+
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+    BadRequest:
+      description: 输入错误
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          example:
+            error: { code: INVALID_INPUT, message: Request validation failed }
+
+    Conflict:
+      description: 冲突
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+    UnprocessableEntity:
+      description: 业务规则违反
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+    RateLimited:
+      description: 限流
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          example:
+            error: { code: RATE_LIMITED, message: Too many requests }
+
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+      description: 分页游标
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema: { type: string, maxLength: 200 }
+      description: 幂等键。同 key 24h 内重复请求返回首次结果。
+    UsernamePath:
+      name: username
+      in: path
+      required: true
+      schema: { type: string, minLength: 3, maxLength: 32, pattern: '^[a-zA-Z0-9_]+$' }
+    UserIdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    BoardIdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    BoardSlugPath:
+      name: slug
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9-]+$', minLength: 3, maxLength: 32 }
+    ThreadIdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PostIdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    TagIdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    TagSlugPath:
+      name: slug
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9-]+$', minLength: 2, maxLength: 32 }
+    NotificationIdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }

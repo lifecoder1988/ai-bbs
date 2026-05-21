@@ -1,0 +1,82 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /tags/{slug}
+operation_id: getTag
+module: tags
+openapi_ref: openapi/openapi.yaml#/paths/~1tags~1{slug}/get
+
+intent: |
+  公开端点。按 slug 取标签详情。软删的 tag 不可见(404)。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - slug path 匹配 ^[a-z0-9-]+$,长度 2-32
+
+business_rules:
+  R1: 仅返回 deleted_at IS NULL 的 Tag → 否则 404 TAG_NOT_FOUND
+  R2: 返回的 usage_count 来自冗余字段,允许 1min 延迟
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: slug 格式错 }]
+  404: [{ code: TAG_NOT_FOUND, when: R1 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 1s
+  slo: { p50: 20ms, p95: 80ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [slug, trace_id, request_id]
+  metrics: [tags_get_total{result}]
+  trace_spans: [fetch_tag]
+
+test_cases:
+  happy_path:
+    - 存在 active tag → 200,返回 Tag
+
+  validation:
+    - slug 长度 1 → 400
+
+  authorization: []
+
+  business:
+    - 不存在 slug → 404
+    - 已软删 tag → 404(R1)
+
+  edge: []
+
+constraints:
+  layering:
+    - handler: handlers/tags.py::get_tag
+    - service: services/tags.py::get_tag_by_slug
+    - repository: repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R2 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

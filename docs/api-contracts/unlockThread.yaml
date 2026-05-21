@@ -1,0 +1,95 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /threads/{id}/unlock
+operation_id: unlockThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1unlock/post
+
+intent: |
+  Mod/admin 解锁主题帖(locked → open)。幂等。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - thread.deleted_at IS NULL
+  - thread.status IN ('locked', 'open')
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403
+  R2: thread.deleted_at IS NULL → 否则 404
+  R3: thread.status='locked' → 切换到 'open'
+  R4: thread.status='open' → 幂等
+  R5: thread.status IN ('draft','hidden') → 422 ILLEGAL_STATE_TRANSITION
+
+side_effects:
+  - UPDATE threads SET status='open', updated_at=now() WHERE id=$thread_id AND status='locked'
+  - 仅在变化时:写审计 audit_logs(action=thread.unlock)
+  - 仅在变化时:发布事件 thread.status_changed(from=locked, to=open)
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+  422: [{ code: ILLEGAL_STATE_TRANSITION, when: R5 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 40ms, p95: 150ms }
+
+security:
+  scopes: [threads:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, was_changed, trace_id, request_id]
+  metrics: [threads_unlock_total{result, was_changed}]
+  trace_spans: [check_role, transition, emit]
+
+test_cases:
+  happy_path:
+    - moderator 解锁 locked thread → 200,status=open
+    - 重复 unlock 已 open → 200(R4)
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+    - 普通 user → 403
+
+  business:
+    - draft → 422
+    - hidden → 422
+    - 软删 thread → 404
+
+  edge: []
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::unlock_thread
+    - service: services/threads.py::unlock_thread
+    - repository: repositories/threads.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

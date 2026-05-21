@@ -1,0 +1,104 @@
+# ============================================================
+# 单 API 业务契约模板
+# 由 api-design skill 产出,api-implement skill 消费
+# ============================================================
+
+# 状态(由 skill 维护)
+status: draft              # draft → confirmed → implemented
+confirmed_at: null
+implemented_at: null
+
+# --- 1. 标识 ---
+operation: <METHOD /path>
+operation_id: <camelCase>           # 必须与 openapi.yaml 中一致
+module: <模块名>
+openapi_ref: openapi/openapi.yaml#/paths/<path>/<method>
+
+# --- 2. 业务语义 ---
+intent: |
+  <2-3 句说清楚:为什么存在?谁调用?什么场景?>
+
+# --- 3. 前置条件 ---
+preconditions:
+  - <调用前必须满足的状态>
+
+# --- 4. 输入约束(细节,补充 OpenAPI)---
+input:
+  cross_field_rules:
+    - <跨字段规则,如"body 至少含一个字段">
+    - <如"未声明字段直接 400,不静默忽略">
+
+# --- 5. 业务规则(编号)---
+business_rules:
+  R1: <规则 1>
+  R2: <规则 2>
+
+# --- 6. 副作用 ---
+side_effects:
+  - <审计 / 事件 / 缓存失效 / 通知 / 计数>
+
+# --- 7. 错误细节(补充 OpenAPI 的 4xx)---
+errors:
+  400: [{ code: INVALID_INPUT, when: <...> }]
+  401: [{ code: UNAUTHENTICATED, when: <...> }]
+  403: [{ code: FORBIDDEN, when: <...> }]
+  404: [{ code: <RESOURCE>_NOT_FOUND, when: <...> }]
+  409: [{ code: <...>, when: <...> }]
+  422: [{ code: <...>, when: <...> }]
+  429: [{ code: RATE_LIMITED, when: <...> }]
+
+# --- 8. 幂等性与并发 ---
+idempotency:
+  is_idempotent: <true | false>
+  supports_idempotency_key: <true | false>
+  ttl: <如 24h>
+concurrency:
+  strategy: <optimistic_lock | pessimistic_lock | none>
+
+# --- 9. 性能 ---
+performance:
+  rate_limit: <如 30/min/user>
+  timeout: <如 3s>
+  slo: { p50: <...>, p95: <...> }
+
+# --- 10. 安全 ---
+security:
+  scopes: []
+  ownership_rule: <...>
+  pii_fields: []
+  audit: <true | false>
+
+# --- 11. 可观测 ---
+observability:
+  log_fields: []
+  metrics: []
+  trace_spans: []
+
+# --- 12. 测试用例 ---
+test_cases:
+  happy_path: []
+  validation: []
+  authorization: []
+  business: []
+  edge: []
+
+# --- 13. 实现约束 ---
+constraints:
+  layering:
+    - handler 只做参数解析 → 调 service → 包装响应
+    - 业务规则全在 service 层
+    - 数据访问走 repository
+  dependencies: []
+  naming: [继承 CLAUDE.md 全局约定]
+
+# --- 14. 上下文文件 ---
+context_files: []
+do_not_touch: [继承 CLAUDE.md 全局 do_not_touch]
+
+# --- 15. 完成标准 ---
+done_when:
+  - 所有 test_cases 通过
+  - make backend-verify 通过
+  - R1..Rn 在代码中均有 # R<n> 注释
+  - openapi.yaml 与实现行为一致(schemathesis 通过)
+  - 实现总结已输出

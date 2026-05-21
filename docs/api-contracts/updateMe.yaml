@@ -1,0 +1,103 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: PATCH /users/me
+operation_id: updateMe
+module: users
+openapi_ref: openapi/openapi.yaml#/paths/~1users~1me/patch
+
+intent: |
+  当前用户更新自己的可改资料:display_name / avatar_url / bio。username 与 email 不可改(领域:username 创建后不可改;email 改动有验证流程,留 v1.1)。
+
+preconditions:
+  - 调用者持有有效 access_token
+  - user.status='active' 且 deleted_at IS NULL
+
+input:
+  cross_field_rules:
+    - 至少包含一个字段(minProperties: 1),否则 400 INVALID_INPUT
+    - 未声明字段直接 400(尝试改 username/email/role/status 立即 400)
+    - display_name 1-50 chars
+    - avatar_url 长度 ≤ 500,允许 null 显式清空
+    - bio 长度 ≤ 500,允许 null 显式清空
+
+business_rules:
+  R1: 仅当 user.status='active' 且未软删才能改自身(领域 I3)— 否则 403 ACCOUNT_DISABLED
+  R2: 不允许通过本接口改 username/email/role/status,即使 body 含也 400 INVALID_INPUT
+  R3: 字段全部 trim;display_name trim 后空 → 400 INVALID_INPUT
+  R4: 写入后 updated_at = now(),发布事件 user.updated(changed_fields)
+
+side_effects:
+  - UPDATE users SET ... WHERE id = $actor_id
+  - 写审计 audit_logs(actor=user_id, target=user_id, action=user.update, changed_fields=[...])
+  - 发布事件 user.updated
+
+errors:
+  400: [{ code: INVALID_INPUT, when: body 空 / 含未声明字段 / 字段格式错 }]
+  401: [{ code: UNAUTHENTICATED, when: 无 token }]
+  403: [{ code: ACCOUNT_DISABLED, when: R1 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 30ms, p95: 100ms }
+
+security:
+  scopes: []
+  ownership_rule: actor.id == user.id
+  pii_fields: [avatar_url, bio]
+  audit: true
+
+observability:
+  log_fields: [user_id, changed_fields, trace_id, request_id]
+  metrics: [users_update_me_total{result}]
+  trace_spans: [validate_input, update_db, emit_event]
+
+test_cases:
+  happy_path:
+    - 改 display_name → 200,返回 UserPrivate
+    - 同时改 display_name + bio → 200
+    - avatar_url 设为 null(显式清空)→ 200
+
+  validation:
+    - 空 body → 400 INVALID_INPUT
+    - body 含 username/email/role → 400
+    - display_name 长度 0 → 400
+    - display_name 仅空格 → 400(R3)
+    - bio 长度 501 → 400
+
+  authorization:
+    - 无 token → 401
+    - suspended user → 403(R1)
+    - banned / 软删 → 403
+
+  business: []
+
+  edge:
+    - 改成与现有值相同 → 200,但 audit log 仍记录(changed_fields 为空时可省略事件)
+
+constraints:
+  layering:
+    - handler: handlers/users.py::update_me
+    - service: services/users.py::update_me
+    - repository: repositories/users.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - backend/src/services/users.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

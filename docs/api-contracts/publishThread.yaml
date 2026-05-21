@@ -1,0 +1,105 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /threads/{id}/publish
+operation_id: publishThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1publish/post
+
+intent: |
+  作者把自己的 draft thread 发布为 open。单向操作(open 不可回 draft)。
+  幂等:对已是 open 的 thread 调用返回 200 + 当前 thread,不再发事件。
+
+preconditions:
+  - actor.id == thread.created_by(领域 thread 状态机:draft → open 仅 author)
+  - thread.deleted_at IS NULL
+  - thread.status IN ('draft', 'open')
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.id == thread.created_by 否则 403 FORBIDDEN(本端点 mod/admin 也不行;领域状态机限制)
+  R2: thread.deleted_at IS NULL → 否则 404
+  R3: thread.status='draft' → 切换到 'open',触发计数与事件
+  R4: thread.status='open' → 幂等返回 200,不切换不发事件
+  R5: thread.status IN ('locked','hidden') → 422 ILLEGAL_STATE_TRANSITION(状态机)
+  R6: 发布瞬间 Board.thread_count + 1(异步事件驱动,领域 BR5)
+  R7: 当前 actor.status='active' AND deleted_at IS NULL 否则 403 ACCOUNT_DISABLED
+
+side_effects:
+  - UPDATE threads SET status='open', updated_at=now() WHERE id=$thread_id AND status='draft'(条件原子)
+  - 仅在变化时:写审计 audit_logs(action=thread.publish)
+  - 仅在变化时:发布事件 thread.published(driver for Board.thread_count + 1)
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403:
+    - { code: FORBIDDEN, when: R1 }
+    - { code: ACCOUNT_DISABLED, when: R7 }
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+  422: [{ code: ILLEGAL_STATE_TRANSITION, when: R5 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+  note: UPDATE WHERE status='draft' 自动幂等防并发
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [threads:write]
+  ownership_rule: actor.id == thread.created_by
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, was_changed, trace_id, request_id]
+  metrics: [threads_publish_total{result, was_changed}]
+  trace_spans: [fetch_thread, check_actor, transition, emit]
+
+test_cases:
+  happy_path:
+    - author 发布 draft → 200,status=open,Board.thread_count +1,事件 thread.published 已发
+    - 已 open 再调用 → 200,无副作用(R4 幂等)
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+    - 非 author 普通 user → 403(R1)
+    - moderator 调用他人 draft → 403(R1)
+    - suspended author → 403 ACCOUNT_DISABLED
+
+  business:
+    - thread.status='locked' → 422 ILLEGAL_STATE_TRANSITION
+    - thread.status='hidden' → 422 ILLEGAL_STATE_TRANSITION
+    - 软删 thread → 404
+
+  edge:
+    - 并发 2 次 publish → 仅一次触发 thread_count 增加(R3 原子)
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::publish_thread
+    - service: services/threads.py::publish_thread
+    - repository: repositories/threads.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R7 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

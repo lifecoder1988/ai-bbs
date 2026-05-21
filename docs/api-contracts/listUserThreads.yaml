@@ -1,0 +1,104 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /users/{username}/threads
+operation_id: listUserThreads
+module: users
+openapi_ref: openapi/openapi.yaml#/paths/~1users~1{username}~1threads/get
+
+intent: |
+  公开端点。列出某 user 公开发布的主题,供他人公开主页"TA 的主题"列表使用。
+  与 listMyThreads 不同:本端点针对**他人**,严格排除 draft / hidden / 软删(避免暴露非公开内容)。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - username path 匹配 ^[a-zA-Z0-9_]+$,长度 3-32
+    - cursor 可选
+    - limit 1-50,默认 20
+
+business_rules:
+  R1: target user 必须存在且 deleted_at IS NULL AND status != 'banned' → 否则 404 USER_NOT_FOUND
+       (与 getUserByUsername 一致:banned 用户视为不存在;suspended 主页仍可读,内容仍可见)
+  R2: 仅返回 thread.created_by = target.id AND thread.deleted_at IS NULL AND thread.status IN ('open', 'locked')
+  R3: 排除 draft / hidden(即使是看自己,也走 listMyThreads;本端点严格公开视图)
+  R4: 排序:created_at DESC, id DESC(稳定 tiebreak)
+  R5: 返回 ThreadSummary;author 嵌入 = target user(都一样,可省略 N+1)
+  R6: cursor 编码 (created_at, id)
+  R7: 即使调用者是 target user 本人,本端点也**不**返回 draft / hidden(R3);要看 draft 走 listMyThreads
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: username/limit/cursor 格式错 }]
+  404: [{ code: USER_NOT_FOUND, when: R1 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点;不论调用者是谁,都走"公开视图")
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [target_username, result_count, trace_id, request_id]
+  metrics: [users_list_threads_total{result}]
+  trace_spans: [check_user, query_threads, batch_load_tags]
+
+test_cases:
+  happy_path:
+    - 存在 active user,有 3 个 open + 1 个 draft → 200,返回 3 条(R3)
+    - 翻页 cursor → 续接
+    - 该 user 是当前 actor 自己 → 仍只返回公开 thread(R7)
+
+  validation:
+    - username 长度 2 → 400
+    - limit=51 → 400
+
+  authorization: []
+
+  business:
+    - 不存在的 username → 404
+    - banned user → 404
+    - 软删 user → 404
+    - suspended user(status 非 banned)→ 200(主页可读,与 getUserByUsername 一致)
+
+  edge:
+    - user 的所有 thread 都是 draft / hidden → 200,空数组
+    - 排序:有 locked thread → 与 open thread 混排,只按 created_at(不按 is_pinned,因为 pin 是版块内概念)
+
+constraints:
+  layering:
+    - handler: handlers/users.py::list_user_threads
+    - service: services/users.py::list_user_threads
+    - repository: repositories/threads.py / repositories/users.py
+  notes: |
+    复用 repositories/threads.py 的查询接口;按 created_by + status filter 即可。
+    与 listMyThreads 共享底层 repo 方法,通过参数区分。
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - docs/domain/thread.md
+  - backend/src/services/users.py
+  - backend/src/repositories/threads.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R7 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

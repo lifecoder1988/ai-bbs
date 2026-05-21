@@ -1,0 +1,100 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: DELETE /posts/{id}
+operation_id: deletePost
+module: posts
+openapi_ref: openapi/openapi.yaml#/paths/~1posts~1{id}/delete
+
+intent: |
+  软删回帖。author 或 mod/admin 可触发。
+  软删后 thread.post_count - 1;若该 Post 是 thread.last_post 的对应,触发 thread.last_post_at 重计算(异步)。
+  parent_post_id 关系保留(quote 链不断,见领域 post.md BR1)。
+
+preconditions:
+  - actor.id == post.created_by OR actor.role IN ('moderator','admin')
+  - post.deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.id == post.created_by OR actor.role IN ('moderator','admin') 否则 403
+  R2: post.deleted_at IS NULL → 否则 404
+  R3: 写入 deleted_at = now()
+  R4: 异步:UPDATE threads SET post_count = post_count - 1 WHERE id=$thread_id
+  R5: 异步:若该 post 是当前 thread.last_post → 重计算 last_post_at = MAX(created_at) FROM posts WHERE thread_id=$tid AND deleted_at IS NULL
+  R6: 不级联清理 thread_tag / parent_post_id 关系(保留审计与 quote 链)
+
+side_effects:
+  - UPDATE posts SET deleted_at = now() WHERE id=$post_id AND deleted_at IS NULL
+  - 异步:UPDATE threads SET post_count = post_count - 1, last_post_at = ...(R4/R5)
+  - 写审计 audit_logs(action=post.delete)
+  - 发布事件 post.deleted
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: POST_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [posts:write]
+  ownership_rule: actor.id == post.created_by OR actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, post_id, thread_id, trace_id, request_id]
+  metrics: [posts_delete_total{result}]
+  trace_spans: [check_perms, soft_delete, decrement_count, recalc_last_post, emit]
+
+test_cases:
+  happy_path:
+    - author 软删自己 post → 200,thread.post_count -1
+    - moderator 软删他人 post → 200
+    - 软删 thread.last_post 对应的 post → last_post_at 异步重计算
+
+  validation: []
+
+  authorization:
+    - 普通 user(非 author)→ 403
+    - 无 token → 401
+
+  business:
+    - 软删已软删 post → 404
+    - 不存在 post → 404
+
+  edge:
+    - 软删后 Post.parent_post_id 关系保留;quote 我的回帖的 child post 在响应中显示 parent_preview body="[已删除]"
+    - 异步计数失败 → 不影响响应,有补偿任务定期对账
+
+constraints:
+  layering:
+    - handler: handlers/posts.py::delete_post
+    - service: services/posts.py::delete_post
+    - repository: repositories/posts.py / repositories/threads.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/post.md
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R6 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

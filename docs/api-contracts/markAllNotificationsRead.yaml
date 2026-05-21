@@ -1,0 +1,86 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /notifications/read-all
+operation_id: markAllNotificationsRead
+module: notifications
+openapi_ref: openapi/openapi.yaml#/paths/~1notifications~1read-all/post
+
+intent: |
+  当前用户一键全部已读。返回标记数量。幂等(再次调用 marked_count=0)。
+
+preconditions:
+  - actor 持有有效 access_token
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: 仅影响 recipient_id = actor.id AND read_at IS NULL 的 Notification
+  R2: 一律 read_at = now()
+  R3: 返回 marked_count = 实际更新的行数
+
+side_effects:
+  - UPDATE notifications SET read_at = now() WHERE recipient_id=$actor_id AND read_at IS NULL
+  - 发布事件 notification.bulk_read(payload: recipient_id, marked_count)— 仅在 marked_count > 0 时发
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 10/min/user
+  timeout: 3s
+  slo: { p50: 50ms, p95: 300ms }
+
+security:
+  scopes: []
+  ownership_rule: actor.id == notification.recipient_id(全部强制)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [actor_id, marked_count, trace_id, request_id]
+  metrics: [notifications_bulk_read_total{result}]
+  trace_spans: [bulk_update, emit]
+
+test_cases:
+  happy_path:
+    - 有 N 条未读 → 200,marked_count=N
+    - 无未读 → 200,marked_count=0(R3 幂等)
+    - 二次调用 → marked_count=0
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+
+  business: []
+
+  edge:
+    - 大量未读(>1000)→ 单条 UPDATE 完成;若耗时超 timeout,可分批(实现层关心)
+    - 仅在 marked_count > 0 时发事件(防噪音)
+
+constraints:
+  layering:
+    - handler: handlers/notifications.py::mark_all_read
+    - service: services/notifications.py::mark_all_read
+    - repository: repositories/notifications.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/notification.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R3 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,93 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /notifications
+operation_id: listNotifications
+module: notifications
+openapi_ref: openapi/openapi.yaml#/paths/~1notifications/get
+
+intent: |
+  当前用户的通知收件箱。默认按"未读优先,然后 created_at DESC"。可选 ?only_unread=true 仅看未读。
+
+preconditions:
+  - actor 持有有效 access_token
+
+input:
+  cross_field_rules:
+    - cursor 可选
+    - limit 1-50,默认 20
+    - only_unread 可选,boolean,默认 false
+
+business_rules:
+  R1: 仅返回 recipient_id = actor.id 的 Notification
+  R2: 软删 / banned 的 actor 不再生成新通知,但历史保留 — 本端点拒绝(401 前置校验)
+  R3: 默认排序:read_at NULLS FIRST(未读在前), created_at DESC, id DESC
+  R4: only_unread=true → 额外条件 read_at IS NULL
+  R5: 嵌入 actor = UserPublic(若 actor_id 非 NULL);payload 直接返回 jsonb
+  R6: cursor 编码 (read_at_flag, created_at, id)
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: limit/cursor/only_unread 格式错 }]
+  401: [{ code: UNAUTHENTICATED }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 60/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: []
+  ownership_rule: actor.id == notification.recipient_id(强制)
+  pii_fields: [payload(可能含 actor_username / thread_title 摘要)]
+  audit: false
+
+observability:
+  log_fields: [actor_id, only_unread, result_count, trace_id, request_id]
+  metrics: [notifications_list_total{result, only_unread}]
+  trace_spans: [decode_cursor, query, batch_load_actor, encode_cursor]
+
+test_cases:
+  happy_path:
+    - 默认 → 200,未读在前
+    - ?only_unread=true → 200,仅未读
+    - 翻页 → 续接
+
+  validation:
+    - limit=51 → 400
+    - only_unread='yes' → 400
+
+  authorization:
+    - 无 token → 401
+
+  business: []
+
+  edge:
+    - actor_id 为 NULL 的 system 通知 → actor 字段不嵌入
+    - 大量未读(>50)→ 分页正确,前端可一次拉满 limit=50 显示
+
+constraints:
+  layering:
+    - handler: handlers/notifications.py::list_notifications
+    - service: services/notifications.py::list_notifications
+    - repository: repositories/notifications.py / repositories/users.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/notification.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R6 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

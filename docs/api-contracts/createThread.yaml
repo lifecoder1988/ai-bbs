@@ -1,0 +1,126 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /boards/{slug}/threads
+operation_id: createThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1boards~1{slug}~1threads/post
+
+intent: |
+  在版块下创建一个主题帖。可指定 status='draft'(存草稿)或 'open'(立即发布,默认)。
+  可选 tag_ids 一次性挂上(上限 5)。
+
+preconditions:
+  - actor 持有有效 access_token,user.status='active' 且未软删(领域 user I3)
+  - 目标 Board 存在、未软删、未归档(领域 board I2 仅对 status=open 创建生效;draft 也不允许见 R3)
+
+input:
+  cross_field_rules:
+    - title 1-200,trim 后非空
+    - body 1-50000
+    - status 可选,枚举 [draft, open],默认 open
+    - tag_ids 可选,数组,最多 5 个 uuid;每个 tag 必须 active 且未软删
+    - 未声明字段 400
+
+business_rules:
+  R1: actor user.status='active' AND deleted_at IS NULL 否则 403 ACCOUNT_DISABLED
+  R2: 目标 Board deleted_at IS NULL 否则 404 BOARD_NOT_FOUND
+  R3: 目标 Board.is_archived=true 时禁止创建(无论 draft/open)→ 403 BOARD_ARCHIVED(领域 board I2)
+  R4: title trim 后非空 否则 400 INVALID_INPUT
+  R5: tag_ids 中所有 tag 必须 deleted_at IS NULL(领域 tag I3 — 软删 tag 不可挂)→ 否则 422 INVALID_TAG
+  R6: tag_ids 长度 ≤ 5(领域 thread I6)→ 超出 422 TAG_LIMIT_EXCEEDED
+  R7: 初始 is_pinned=false;若 status=draft 则 last_post_at=NULL 且不计入 Board.thread_count(领域 BR5/I9)
+  R8: 若 status=open:立即触发 thread.created + thread.published(同步发);若 status=draft:仅触发 thread.created
+  R9: created_by = actor.id
+
+side_effects:
+  - INSERT threads(...)
+  - 若 tag_ids 非空:INSERT thread_tag(...)
+  - 若 status=open:UPDATE boards SET thread_count = thread_count + 1 WHERE id=$board_id(异步事件驱动)
+  - 写审计 audit_logs(actor=actor_id, target=thread_id, action=thread.create, details={status, tag_count})
+  - 发布事件 thread.created
+  - 若 status=open 额外发布 thread.published
+
+errors:
+  400: [{ code: INVALID_INPUT, when: title/body/status 格式错或含未声明字段 / R4 }]
+  401: [{ code: UNAUTHENTICATED }]
+  403:
+    - { code: ACCOUNT_DISABLED, when: R1 }
+    - { code: BOARD_ARCHIVED, when: R3 }
+  404: [{ code: BOARD_NOT_FOUND, when: R2 }]
+  422:
+    - { code: INVALID_TAG, when: R5 }
+    - { code: TAG_LIMIT_EXCEEDED, when: R6 }
+  429: [{ code: RATE_LIMITED, when: 同 user 超 10/min }]
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: true
+  ttl: 24h
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 10/min/user
+  timeout: 3s
+  slo: { p50: 80ms, p95: 300ms }
+
+security:
+  scopes: [threads:write]
+  ownership_rule: actor.status='active'
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, board_id, thread_id, status, tag_count, trace_id, request_id]
+  metrics: [threads_create_total{result, status, reason}]
+  trace_spans: [check_actor, check_board, validate_tags, write_thread, attach_tags, emit]
+
+test_cases:
+  happy_path:
+    - active user 创建 status=open + 2 tags → 201,thread.status=open,Board.thread_count +1
+    - 创建 status=draft → 201,thread.status=draft,Board.thread_count 不变(R7)
+    - 不传 status → 默认 open
+
+  validation:
+    - body 缺 title → 400
+    - title 仅空格 → 400(R4 trim 后空)
+    - body 长度 50001 → 400
+    - tag_ids 长度 6 → 422 TAG_LIMIT_EXCEEDED
+    - body 含 is_pinned → 400(未声明)
+
+  authorization:
+    - 无 token → 401
+    - suspended user → 403 ACCOUNT_DISABLED
+    - 软删 user → 401(token 校验先拦)
+
+  business:
+    - Board 不存在 → 404
+    - Board 已归档 → 403 BOARD_ARCHIVED
+    - tag_ids 含已软删 tag → 422 INVALID_TAG
+    - tag_ids 含不存在 tag id → 422 INVALID_TAG
+
+  edge:
+    - 同 Idempotency-Key 24h 内重复 → 返回首次结果
+    - 创建 draft 后 publishThread 才计入 thread_count
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::create_thread
+    - service: services/threads.py::create_thread
+    - repository: repositories/threads.py / repositories/boards.py / repositories/tags.py
+  dependencies: [EventBus, AuditService]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+  - docs/domain/board.md
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R9 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,99 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /boards/{slug}/threads
+operation_id: listBoardThreads
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1boards~1{slug}~1threads/get
+
+intent: |
+  公开端点。版块下主题帖列表,默认按"置顶在前,然后 last_post_at 倒序"。
+  排除 draft / hidden / 软删(对匿名 + 普通 user);可选 ?tag=<slug> 过滤。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - slug path param 匹配 ^[a-z0-9-]+$
+    - cursor 可选,字符串
+    - limit 1-50,默认 20
+    - tag 可选,tag slug
+
+business_rules:
+  R1: 目标 Board deleted_at IS NULL → 否则 404 BOARD_NOT_FOUND
+  R2: 默认过滤:status='open' OR 'locked';**排除** draft / hidden / 软删
+  R3: 排序:is_pinned DESC, COALESCE(last_post_at, created_at) DESC, created_at DESC(稳定 tiebreak)
+  R4: ?tag 过滤:JOIN thread_tag + tag,只保留 tag.deleted_at IS NULL 的 thread
+  R5: 返回 ThreadSummary(无 body);author 与 tags 嵌入,使用 batch 加载避免 N+1
+  R6: 分页基于 cursor(opaque,服务端编码 last_pinned/last_last_post_at/last_id)
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: limit/tag/cursor 格式错 }]
+  404: [{ code: BOARD_NOT_FOUND, when: R1 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 2s
+  slo: { p50: 60ms, p95: 250ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [board_id, tag, limit, has_cursor, result_count, trace_id, request_id]
+  metrics: [threads_list_board_total{result}]
+  trace_spans: [check_board, decode_cursor, query, batch_load_author_tags, encode_cursor]
+
+test_cases:
+  happy_path:
+    - 一页 limit=20 → 200,is_pinned 在前,last_post_at desc
+    - 翻页 cursor → 续接
+    - ?tag=foo → 仅含 tag.slug=foo 的 thread
+
+  validation:
+    - limit=51 → 400
+    - cursor 格式非法 → 400
+
+  authorization: []
+
+  business:
+    - Board 不存在 → 404
+    - Board 已软删 → 404
+    - Board 已归档 → 200(仍可读,thread 列表正常)
+
+  edge:
+    - 一个 tag 已被软删 → 不应被 ?tag 过滤命中(R4)
+    - draft thread 即使匹配 ?tag 也不出现(R2)
+    - hidden thread 不出现(R2)— 即使 actor 是 author 也不出现于本端点;查 listMyThreads
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::list_board_threads
+    - service: services/threads.py::list_board_threads
+    - repository: repositories/threads.py / repositories/users.py / repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+  - docs/domain/board.md
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R6 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,113 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: PUT /admin/users/{id}/status
+operation_id: setUserStatus
+module: users
+openapi_ref: openapi/openapi.yaml#/paths/~1admin~1users~1{id}~1status/put
+
+intent: |
+  Moderator / admin 改变其他用户的账号状态(active / suspended / banned)。banned 是终态(但 admin 仍可手工恢复)。
+
+preconditions:
+  - 调用者持有有效 access_token
+  - actor.role IN ('moderator', 'admin')
+  - target user 存在(含已 banned;不含 deleted_at IS NOT NULL)
+
+input:
+  cross_field_rules:
+    - body.status 必填,枚举 [active, suspended, banned]
+    - body.reason 可选,长度 ≤ 500(运营备注,落 audit_logs.details)
+    - 未声明字段直接 400
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403 FORBIDDEN
+  R2: target user 必须未软删 → 否则 404 USER_NOT_FOUND
+  R3: actor 不可对自己 setStatus(防自残)→ 403 SELF_TARGET_NOT_ALLOWED
+  R4: moderator 不能改 admin / moderator 的 status;admin 可改任何人 → 403 FORBIDDEN(moderator + target.role IN ('moderator','admin'))
+  R5: 状态切换合法性:active↔suspended;active/suspended→banned;banned→active(admin 复活;moderator 不可解 banned)
+  R6: 同状态写入幂等(active→active 返回 200 no-op,不发事件)
+  R7: 改为 suspended/banned 时,吊销该 user 全部 refresh_token
+
+side_effects:
+  - UPDATE users SET status = $new, updated_at = now() WHERE id = $target_id
+  - R7 触发:UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $target_id
+  - 写审计 audit_logs(actor=actor_id, target=target_id, action=user.set_status, details={from, to, reason})
+  - 发布事件 user.status_changed(from, to, by, reason)
+
+errors:
+  400: [{ code: INVALID_INPUT, when: status 不在枚举 / 含未声明字段 }]
+  401: [{ code: UNAUTHENTICATED, when: 无 token }]
+  403:
+    - { code: FORBIDDEN, when: R1 / R4 触发 }
+    - { code: SELF_TARGET_NOT_ALLOWED, when: R3 }
+  404: [{ code: USER_NOT_FOUND, when: R2 }]
+  422: [{ code: ILLEGAL_STATE_TRANSITION, when: 切换路径不在 R5 枚举(如 moderator 解 banned) }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+  note: 同 user 并发改 status 仅一个成功(基于 updated_at 或 version)
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [users:moderate]
+  ownership_rule: actor.role IN ('moderator','admin');moderator 不可对 mod/admin 操作(R4)
+  pii_fields: [reason]
+  audit: true
+
+observability:
+  log_fields: [actor_id, actor_role, target_id, from, to, reason, trace_id, request_id]
+  metrics: [users_set_status_total{result, from, to}]
+  trace_spans: [check_role, check_transition, update_user, revoke_tokens, emit]
+
+test_cases:
+  happy_path:
+    - admin 把 active user → suspended → 200,事件发布,refresh_token 吊销
+    - admin 把 banned user → active → 200(R5)
+    - moderator 把 active user → suspended → 200
+    - 重复写入 active → active → 200 幂等
+
+  validation:
+    - body 缺 status → 400
+    - body.status='unknown' → 400
+    - reason 长度 501 → 400
+
+  authorization:
+    - 普通 user 调用 → 403 FORBIDDEN(R1)
+    - moderator 改自己 → 403 SELF_TARGET_NOT_ALLOWED(R3)
+    - moderator 改 admin → 403(R4)
+    - admin 改自己 → 403(R3)
+
+  business:
+    - moderator 解 banned → 422 ILLEGAL_STATE_TRANSITION(R5)
+    - target user 已软删 → 404
+
+  edge:
+    - 已 suspended 改 active,refresh_token 不再额外操作(因吊销发生在改 suspended/banned 时)
+    - 同 target 并发改不同 status → 仅一个成功
+
+constraints:
+  layering:
+    - handler: handlers/users.py::set_status
+    - service: services/users.py::set_user_status
+    - repository: repositories/users.py / repositories/refresh_tokens.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R7 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

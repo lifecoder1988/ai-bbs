@@ -1,0 +1,96 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /threads/{id}/pin
+operation_id: pinThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1pin/post
+
+intent: |
+  Mod/admin 置顶主题帖(is_pinned=true)。仅 status=open 可置顶(领域 thread I10)。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - thread.deleted_at IS NULL
+  - thread.status='open'
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403
+  R2: thread.deleted_at IS NULL → 否则 404
+  R3: thread.status != 'open' → 422 ILLEGAL_PIN_STATE(I10:仅 open 可置顶)
+  R4: thread.is_pinned=true → 幂等返回 200,不发事件
+  R5: thread.is_pinned=false → 切换为 true,触发事件
+
+side_effects:
+  - UPDATE threads SET is_pinned=true, updated_at=now() WHERE id=$thread_id AND status='open' AND is_pinned=false
+  - 仅在变化时:写审计 audit_logs(action=thread.pin)
+  - 仅在变化时:发布事件 thread.pinned
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+  422: [{ code: ILLEGAL_PIN_STATE, when: R3 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [threads:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, was_changed, trace_id, request_id]
+  metrics: [threads_pin_total{result, was_changed}]
+  trace_spans: [check_role, check_state, pin, emit]
+
+test_cases:
+  happy_path:
+    - moderator pin open thread → 200,is_pinned=true,事件已发
+    - 重复 pin 已置顶 → 200(R4)
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+    - 普通 user → 403
+
+  business:
+    - thread.status='draft' → 422 ILLEGAL_PIN_STATE
+    - thread.status='locked' → 422
+    - thread.status='hidden' → 422
+    - 软删 → 404
+
+  edge: []
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::pin_thread
+    - service: services/threads.py::pin_thread
+    - repository: repositories/threads.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

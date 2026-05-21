@@ -1,0 +1,93 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /boards/{id}/archive
+operation_id: archiveBoard
+module: boards
+openapi_ref: openapi/openapi.yaml#/paths/~1boards~1{id}~1archive/post
+
+intent: |
+  mod/admin 归档版块。归档后禁止新建 Thread(领域 board.md I2),但已有 Thread / Post 可读、可编辑。
+  幂等:对已归档 Board 重复调用返回 200 + 当前 Board。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - 目标 Board 存在且 deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403 FORBIDDEN
+  R2: Board deleted_at IS NULL → 否则 404 BOARD_NOT_FOUND
+  R3: is_archived=true 时幂等(不改动,不重发事件)
+  R4: 写入 is_archived=true,updated_at = now()
+
+side_effects:
+  - UPDATE boards SET is_archived = true WHERE id = $id AND is_archived = false(条件谓词保证幂等)
+  - 写审计 audit_logs(actor=actor_id, target=board_id, action=board.archive)— 仅在实际状态变化时记录
+  - 发布事件 board.archived — 仅在实际状态变化时
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: BOARD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+  note: UPDATE WHERE is_archived=false 自然防并发双写
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [boards:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, board_id, was_changed, trace_id, request_id]
+  metrics: [boards_archive_total{result, was_changed}]
+  trace_spans: [check_role, archive]
+
+test_cases:
+  happy_path:
+    - mod 归档 active Board → 200,is_archived=true,事件已发
+    - 重复 archive 已归档 Board → 200,is_archived=true,事件不重发(R3)
+
+  validation: []
+
+  authorization:
+    - 普通 user → 403
+    - 无 token → 401
+
+  business:
+    - Board 已软删 → 404
+
+  edge:
+    - 归档后,createThread 在该版块下 → 403(由 createThread 实施 I2)
+
+constraints:
+  layering:
+    - handler: handlers/boards.py::archive_board
+    - service: services/boards.py::archive_board
+    - repository: repositories/boards.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,91 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /boards/{id}/unarchive
+operation_id: unarchiveBoard
+module: boards
+openapi_ref: openapi/openapi.yaml#/paths/~1boards~1{id}~1unarchive/post
+
+intent: |
+  mod/admin 取消归档。幂等。archive 与 unarchive 配对存在,语义对称。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - 目标 Board 存在且 deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403 FORBIDDEN
+  R2: Board deleted_at IS NULL → 否则 404
+  R3: is_archived=false 时幂等(不改动)
+  R4: 写入 is_archived=false,updated_at = now()
+
+side_effects:
+  - UPDATE boards SET is_archived = false WHERE id = $id AND is_archived = true
+  - 写审计 audit_logs(action=board.unarchive)— 仅在实际变化
+  - 发布事件 board.unarchived — 仅在实际变化
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: BOARD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [boards:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, board_id, was_changed, trace_id, request_id]
+  metrics: [boards_unarchive_total{result, was_changed}]
+  trace_spans: [check_role, unarchive]
+
+test_cases:
+  happy_path:
+    - mod 取消归档 → 200
+    - 重复 unarchive → 200(R3 幂等)
+
+  validation: []
+
+  authorization:
+    - 普通 user → 403
+    - 无 token → 401
+
+  business:
+    - Board 已软删 → 404
+
+  edge:
+    - 取消归档后,createThread → 200
+
+constraints:
+  layering:
+    - handler: handlers/boards.py::unarchive_board
+    - service: services/boards.py::unarchive_board
+    - repository: repositories/boards.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

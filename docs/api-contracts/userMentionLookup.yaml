@@ -1,0 +1,99 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /users
+operation_id: userMentionLookup
+module: users
+openapi_ref: openapi/openapi.yaml#/paths/~1users/get
+
+intent: |
+  公开端点。按 username 前缀模糊查活跃用户,供前端 @mention 自动补全使用。
+  上限 10 条,不分页,不返回完整 UserPublic 之外的字段。
+
+preconditions:
+  - query 含 q,长度 ≥ 1 ≤ 32
+
+input:
+  cross_field_rules:
+    - q 必填,长度 1-32,字符不限(应用层 ILIKE,转义 % 与 _)
+    - limit 可选,默认 10,上限 10
+
+business_rules:
+  R1: 仅返回 status='active' AND deleted_at IS NULL 的 User(领域 X-BR5)
+  R2: 默认按 username 前缀匹配(SQL: username ILIKE '<q>%'),不做全文检索
+  R3: 按 username 字典序升序返回,上限 limit
+  R4: 即使 q 命中 0 条也返回 200 + 空数组,不 404
+  R5: q 中包含 % / _ 必须先转义,防止 SQL LIKE 通配符滥用
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: q 缺失 / 长度超 32 / limit 越界 }]
+  429: [{ code: RATE_LIMITED, when: 同 ip 超 60/min }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 60/min/ip
+  timeout: 1s
+  slo: { p50: 30ms, p95: 100ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: []
+  audit: false
+  note: 注意防御性 — 不暴露 banned/suspended/deleted 用户,避免猜测注册存在性
+
+observability:
+  log_fields: [q_length, hit_count, trace_id, request_id]
+  metrics: [users_mention_lookup_total]
+  trace_spans: [escape_query, search_db]
+
+test_cases:
+  happy_path:
+    - q='al' 匹配多用户 → 200,返回前 10 个 UserPublic
+    - q='nonexistent' → 200,返回 []
+
+  validation:
+    - 缺 q → 400
+    - q 长度 33 → 400
+    - limit=11 → 400
+
+  authorization: []
+
+  business:
+    - q='al' 命中包含 1 个 banned 用户 → 该 banned 用户被过滤(R1)
+    - q='al' 命中包含 1 个 软删 user → 被过滤
+
+  edge:
+    - q='%_' 含通配符 → 转义后视为字面字符(R5),不应批量返回所有用户
+    - q='Alice' 大小写 → ILIKE 大小写不敏感(应用层决定;v1 不敏感)
+
+constraints:
+  layering:
+    - handler: handlers/users.py::mention_lookup
+    - service: services/users.py::mention_lookup
+    - repository: repositories/users.py
+  notes: |
+    本端点与 getUserByUsername 大小写策略可不同:
+    - getUserByUsername:大小写敏感(精确路径)
+    - userMentionLookup:大小写不敏感(便于补全)
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - backend/src/repositories/users.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

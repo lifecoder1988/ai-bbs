@@ -1,0 +1,103 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: PATCH /boards/{id}
+operation_id: updateBoard
+module: boards
+openapi_ref: openapi/openapi.yaml#/paths/~1boards~1{id}/patch
+
+intent: |
+  mod/admin 修改版块 name/description/sort_order(slug 与 is_archived 不在本端点改;archive 走专用 POST)。
+
+preconditions:
+  - 调用者 role IN ('moderator', 'admin')
+  - 目标 Board 存在且 deleted_at IS NULL
+
+input:
+  cross_field_rules:
+    - body 至少包含 1 个字段(minProperties: 1)→ 否则 400
+    - name 1-50 chars(若提供)
+    - description ≤ 500,允许 null
+    - sort_order 整数(若提供)
+    - 未声明字段 400(尤其拒绝 slug / is_archived)
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403 FORBIDDEN
+  R2: 目标 Board deleted_at IS NULL → 否则 404 BOARD_NOT_FOUND
+  R3: slug / is_archived / thread_count 不可改(D14 类比;由 PATCH schema 拒收)
+  R4: 写入后 updated_at = now()
+
+side_effects:
+  - UPDATE boards SET ... WHERE id = $board_id
+  - 写审计 audit_logs(actor=actor_id, target=board_id, action=board.update, changed_fields=[...])
+  - 发布事件 board.updated
+
+errors:
+  400: [{ code: INVALID_INPUT, when: body 空 / 含未声明字段 / 字段格式错 }]
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: BOARD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [boards:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, board_id, changed_fields, trace_id, request_id]
+  metrics: [boards_update_total{result}]
+  trace_spans: [check_role, fetch_board, update, emit]
+
+test_cases:
+  happy_path:
+    - moderator 改 name → 200
+    - admin 改 description + sort_order → 200
+    - description 设为 null → 200
+
+  validation:
+    - body 空 → 400
+    - body 含 slug → 400(R3)
+    - body 含 is_archived → 400
+    - name 长度 51 → 400
+
+  authorization:
+    - 普通 user → 403(R1)
+    - 无 token → 401
+
+  business:
+    - Board 已软删 → 404
+    - Board 不存在 → 404
+
+  edge:
+    - 归档 Board 仍可编辑 name/description(允许 v1) — 验证:200
+
+constraints:
+  layering:
+    - handler: handlers/boards.py::update_board
+    - service: services/boards.py::update_board
+    - repository: repositories/boards.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

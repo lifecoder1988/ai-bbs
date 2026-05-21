@@ -1,0 +1,106 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /auth/refresh
+operation_id: refreshToken
+module: auth
+openapi_ref: openapi/openapi.yaml#/paths/~1auth~1refresh/post
+
+intent: |
+  公开端点,用 refresh_token 换新的 access_token + 轮换出新 refresh_token,旧 refresh_token 立刻失效。
+  实现 rotation + revocation 模式,避免长生命周期 token 泄露后被持续使用。
+
+preconditions:
+  - body 含合法 refresh_token,且该 token 未吊销、未过期、绑定的 user 仍 active
+
+input:
+  cross_field_rules:
+    - refresh_token 必填
+    - 未声明字段直接 400
+
+business_rules:
+  R1: 解析 refresh_token jti / user_id;查 refresh_tokens 表确认未 revoked 且未过期 → 否则 401 INVALID_REFRESH_TOKEN
+  R2: user.status IN ('suspended','banned') 或 deleted_at IS NOT NULL → 401 INVALID_REFRESH_TOKEN(不暴露用户状态)
+  R3: 旧 refresh_token 立即 revoked = true(rotation)
+  R4: 颁发新 access_token(15min)+ 新 refresh_token(30d),新 refresh_token 入库
+  R5: 检测 token 重用攻击:若提交的 refresh_token 已 revoked,**吊销该 user 全部 refresh_token** + 写告警审计
+
+side_effects:
+  - UPDATE refresh_tokens SET revoked_at = now() WHERE jti = $jti
+  - INSERT refresh_tokens(...)
+  - R5 触发时 UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $user_id
+  - 写审计 audit_logs(actor=user_id, action=user.refresh_token)
+  - R5 触发额外 audit_logs(action=auth.token_reuse_detected, severity=high)
+
+errors:
+  400: [{ code: INVALID_INPUT, when: body 缺 refresh_token 或含未声明字段 }]
+  401: [{ code: INVALID_REFRESH_TOKEN, when: R1/R2 触发,或 R5 重用检测 }]
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+  note: 同 refresh_token 并发刷新只能一个成功(由 UPDATE...WHERE revoked_at IS NULL 保证)
+
+performance:
+  rate_limit: 60/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 100ms }
+
+security:
+  scopes: []
+  ownership_rule: refresh_token 自携带 user_id
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [user_id, jti, ip, user_agent, trace_id, request_id]
+  metrics:
+    - auth_refresh_total{result, reason}
+    - auth_token_reuse_detected_total
+  trace_spans: [parse_token, check_revoked, check_user_status, rotate, emit]
+
+test_cases:
+  happy_path:
+    - 合法 refresh_token → 200,返回新 TokenPair;旧 token 已 revoked
+    - 新 refresh_token 可再次 refresh
+
+  validation:
+    - body 缺 refresh_token → 400
+    - refresh_token 字符串格式非 JWT → 401
+
+  authorization: []
+
+  business:
+    - refresh_token 已过期 → 401
+    - refresh_token 已被 revoke → 401 + R5 链式吊销该 user 全部 token
+    - user 被 ban → 401(不暴露 user 状态)
+    - user 被软删 → 401
+
+  edge:
+    - 同 refresh_token 并发 2 次请求 → 仅 1 个成功(乐观锁,另一 401)
+    - 同 user 并发不同 refresh_token 各刷一次 → 互不影响
+
+constraints:
+  layering:
+    - handler: handlers/auth.py::refresh
+    - service: services/auth.py::refresh_token
+    - repository: repositories/refresh_tokens.py / repositories/users.py
+  dependencies: [JWTService, EventBus, AuditService]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - backend/src/services/auth.py
+  - backend/src/handlers/auth.py
+  - backend/tests/unit/test_refresh.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

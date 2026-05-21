@@ -1,0 +1,88 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /boards
+operation_id: listBoards
+module: boards
+openapi_ref: openapi/openapi.yaml#/paths/~1boards/get
+
+intent: |
+  公开端点。列出全部活跃版块(不分页,版块数为数十量级)。按 sort_order 升序。
+  mod/admin 可传 ?include_archived=true 列出归档;普通用户传该参数被静默忽略。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - include_archived 可选,默认 false
+
+business_rules:
+  R1: 默认仅返回 deleted_at IS NULL 的 Board
+  R2: 默认 is_archived=false;include_archived=true 且 actor.role IN ('moderator','admin') 时返回所有(含 archived)
+  R3: 普通用户传 include_archived=true 静默忽略(应用层校验 actor.role)
+  R4: 排序:sort_order ASC, created_at ASC(稳定排序)
+  R5: thread_count 直接返回当前冗余值(可接受 1min 延迟,见领域 BR2)
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: include_archived 非 boolean }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 1s
+  slo: { p50: 20ms, p95: 80ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [actor_id, include_archived, trace_id, request_id]
+  metrics: [boards_list_total{result}]
+  trace_spans: [fetch_boards]
+
+test_cases:
+  happy_path:
+    - 匿名调用 → 200,只返回未归档未软删的 Board,按 sort_order 升
+    - admin + include_archived=true → 200,返回所有未软删 Board(含归档)
+    - 普通 user + include_archived=true → 200,只返回未归档(R3 静默忽略)
+
+  validation:
+    - include_archived='yes' → 400
+
+  authorization: []
+
+  business: []
+
+  edge:
+    - 无任何 Board → 200,返回 []
+    - 大量 Board(>100)→ 返回时间符合 SLO(若超 100 个考虑后续加分页 v1.1)
+
+constraints:
+  layering:
+    - handler: handlers/boards.py::list_boards
+    - service: services/boards.py::list_boards
+    - repository: repositories/boards.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/board.md
+  - backend/src/services/boards.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

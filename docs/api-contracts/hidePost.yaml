@@ -1,0 +1,92 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /posts/{id}/hide
+operation_id: hidePost
+module: posts
+openapi_ref: openapi/openapi.yaml#/paths/~1posts~1{id}~1hide/post
+
+intent: |
+  作者或 mod/admin 隐藏回帖。hidden 状态下:body 对非授权者占位"[已隐藏]"返回。
+
+preconditions:
+  - actor.id == post.created_by OR actor.role IN ('moderator','admin')
+  - post.deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.id == post.created_by OR actor.role IN ('moderator','admin') 否则 403
+  R2: post.deleted_at IS NULL → 否则 404
+  R3: post.status='visible' → 切换到 'hidden'
+  R4: post.status='hidden' → 幂等
+
+side_effects:
+  - UPDATE posts SET status='hidden', updated_at=now() WHERE id=$post_id AND status='visible'
+  - 仅在变化时:写审计 audit_logs(action=post.hide)
+  - 仅在变化时:发布事件 post.status_changed(from=visible, to=hidden)
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: POST_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [posts:write]
+  ownership_rule: actor.id == post.created_by OR actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, post_id, was_changed, trace_id, request_id]
+  metrics: [posts_hide_total{result, was_changed}]
+  trace_spans: [check_perms, hide, emit]
+
+test_cases:
+  happy_path:
+    - author hide 自己 post → 200,status=hidden
+    - moderator hide 他人 post → 200
+    - 重复 hide → 200(R4)
+
+  validation: []
+
+  authorization:
+    - 普通 user(非 author)→ 403
+    - 无 token → 401
+
+  business:
+    - 软删 post → 404
+
+  edge:
+    - hidden 后,listThreadPosts 中对非授权者 body 占位 — 由 listThreadPosts R4 实施
+
+constraints:
+  layering:
+    - handler: handlers/posts.py::hide_post
+    - service: services/posts.py::hide_post
+    - repository: repositories/posts.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/post.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

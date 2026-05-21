@@ -1,0 +1,97 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: DELETE /threads/{id}
+operation_id: deleteThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}/delete
+
+intent: |
+  软删主题帖。作者或 mod/admin 可触发。不级联软删其下 Post(领域 X-BR1)。
+  若原 thread.status != 'draft' 且 deleted_at 是首次设置,Board.thread_count - 1(领域 BR5)。
+
+preconditions:
+  - actor.id == thread.created_by OR actor.role IN ('moderator','admin')
+  - thread.deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.id == thread.created_by OR actor.role IN ('moderator','admin') 否则 403
+  R2: thread.deleted_at IS NULL → 否则 404
+  R3: 写入 deleted_at = now(),其他字段不变
+  R4: 若原 status != 'draft':Board.thread_count - 1(异步事件驱动)
+  R5: 不级联软删 Post(X-BR1);其下 Post 在公开列表 API 中被过滤
+
+side_effects:
+  - UPDATE threads SET deleted_at = now() WHERE id=$thread_id AND deleted_at IS NULL
+  - 写审计 audit_logs(action=thread.delete)
+  - 发布事件 thread.deleted(payload: thread_id, prior_status)
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [threads:write]
+  ownership_rule: actor.id == thread.created_by OR actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, prior_status, trace_id, request_id]
+  metrics: [threads_delete_total{result, prior_status}]
+  trace_spans: [check_perms, soft_delete, emit]
+
+test_cases:
+  happy_path:
+    - author 软删 open thread → 200,Board.thread_count -1,Post 不级联
+    - moderator 软删他人 thread → 200
+    - 软删 draft thread → 200,Board.thread_count 不变(R4)
+
+  validation: []
+
+  authorization:
+    - 非 author 普通 user → 403
+    - 无 token → 401
+
+  business:
+    - 软删已软删 thread → 404
+    - 不存在 → 404
+
+  edge:
+    - 软删 hidden thread → 200,Board.thread_count -1(只要原 != draft)
+    - 软删 locked thread → 200,Board.thread_count -1
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::delete_thread
+    - service: services/threads.py::delete_thread
+    - repository: repositories/threads.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

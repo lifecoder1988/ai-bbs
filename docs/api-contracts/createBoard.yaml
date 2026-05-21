@@ -1,0 +1,105 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /boards
+operation_id: createBoard
+module: boards
+openapi_ref: openapi/openapi.yaml#/paths/~1boards/post
+
+intent: |
+  Admin 创建新版块。slug 全局唯一,永久冻结(D3 一致)。
+
+preconditions:
+  - 调用者持有有效 access_token,role='admin'(board.md BR3)
+  - body 含 slug + name(description / sort_order 可选)
+
+input:
+  cross_field_rules:
+    - slug 3-32 chars,正则 ^[a-z0-9-]+$
+    - name 1-50 chars
+    - description ≤ 500
+    - sort_order int(默认 0)
+    - 未声明字段 400
+
+business_rules:
+  R1: actor.role='admin' 否则 403 FORBIDDEN(R 角色由 board.md BR3 决定;moderator 不能创建)
+  R2: slug 全局唯一(含已软删的 Board)→ 否则 409 BOARD_SLUG_TAKEN(领域 board.md I1)
+  R3: thread_count 初始化 0,is_archived 初始化 false
+  R4: created_by = actor.id
+  R5: 写入后立即返回 Board 全字段
+
+side_effects:
+  - INSERT boards(...)
+  - 写审计 audit_logs(actor=actor_id, target=board_id, action=board.create)
+  - 发布事件 board.created
+
+errors:
+  400: [{ code: INVALID_INPUT, when: slug/name 格式错或含未声明字段 }]
+  401: [{ code: UNAUTHENTICATED, when: 无 token }]
+  403: [{ code: FORBIDDEN, when: R1(非 admin) }]
+  409: [{ code: BOARD_SLUG_TAKEN, when: R2(含历史软删) }]
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: true
+  ttl: 24h
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [boards:admin]
+  ownership_rule: actor.role='admin'
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, board_id, slug, trace_id, request_id]
+  metrics: [boards_create_total{result}]
+  trace_spans: [check_role, check_slug, write_db, emit]
+
+test_cases:
+  happy_path:
+    - admin 创建 {slug:'tech', name:'技术'} → 201,返回 Board,thread_count=0,is_archived=false
+    - 带 description + sort_order=10 → 201
+
+  validation:
+    - slug 含大写 → 400
+    - slug 长度 2 → 400
+    - name 空 → 400
+    - body 含 thread_count → 400
+
+  authorization:
+    - 无 token → 401
+    - moderator 调用 → 403(R1)
+    - 普通 user → 403
+
+  business:
+    - slug='tech' 已被 active Board 使用 → 409 BOARD_SLUG_TAKEN
+    - slug='tech' 历史曾用,Board 已软删 → 409(永久冻结)
+
+  edge:
+    - 同 Idempotency-Key 24h 内重复 → 返回首次创建结果
+    - 并发同 slug 创建 → DB UNIQUE 兜底,后到的 409
+
+constraints:
+  layering:
+    - handler: handlers/boards.py::create_board
+    - service: services/boards.py::create_board
+    - repository: repositories/boards.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,111 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /threads/{id}/tags
+operation_id: attachThreadTag
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1tags/post
+
+intent: |
+  给主题帖挂一个 Tag。author 或 mod/admin 可触发。单个 Thread 最多 5 个 tag(领域 thread I6)。
+
+preconditions:
+  - actor.id == thread.created_by OR actor.role IN ('moderator','admin')
+  - thread.deleted_at IS NULL
+  - tag 存在且未软删
+  - 当前 thread 已挂的 tag 数 < 5
+
+input:
+  cross_field_rules:
+    - tag_id 必填,uuid
+
+business_rules:
+  R1: actor.id == thread.created_by OR actor.role IN ('moderator','admin') 否则 403
+  R2: thread.deleted_at IS NULL → 否则 404 THREAD_NOT_FOUND
+  R3: tag 必须存在且 deleted_at IS NULL → 否则 422 INVALID_TAG
+  R4: 当前 thread_tag 已含该 (thread_id, tag_id) → 幂等返回 200
+  R5: 当前 thread 已挂 5 个 tag → 422 TAG_LIMIT_EXCEEDED(领域 I6)
+  R6: 写入 thread_tag(thread_id, tag_id, created_at);异步更新 tag.usage_count + 1
+  R7: 不允许在 draft thread 上加 tag(领域 thread I9)→ 422 DRAFT_CANNOT_TAG
+
+side_effects:
+  - INSERT thread_tag(thread_id, tag_id, created_at)  ON CONFLICT DO NOTHING(幂等)
+  - 仅在实际新增时:UPDATE tags SET usage_count = usage_count + 1 WHERE id=$tag_id(异步事件驱动)
+  - 仅在实际新增时:写审计 audit_logs(action=thread.tag)
+  - 仅在实际新增时:发布事件 thread.tagged(thread_id, tag_id, by)
+
+errors:
+  400: [{ code: INVALID_INPUT, when: 缺 tag_id / 非 uuid }]
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+  422:
+    - { code: INVALID_TAG, when: R3 }
+    - { code: TAG_LIMIT_EXCEEDED, when: R5 }
+    - { code: DRAFT_CANNOT_TAG, when: R7 }
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+  note: PK(thread_id, tag_id) + ON CONFLICT 保幂等
+
+performance:
+  rate_limit: 60/min/user
+  timeout: 1s
+  slo: { p50: 40ms, p95: 150ms }
+
+security:
+  scopes: [threads:write]
+  ownership_rule: actor.id == thread.created_by OR actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, tag_id, was_added, trace_id, request_id]
+  metrics: [threads_attach_tag_total{result, was_added}]
+  trace_spans: [check_perms, check_tag, check_limit, insert, emit]
+
+test_cases:
+  happy_path:
+    - author 给自己 thread 加 tag → 200,返回 Thread(含 tags 含新 tag)
+    - 重复挂同 tag → 200(R4 幂等,事件不重发)
+    - moderator 给他人 thread 加 tag → 200
+
+  validation:
+    - 缺 tag_id → 400
+    - tag_id 非 uuid → 400
+
+  authorization:
+    - 普通 user(非 author)→ 403
+
+  business:
+    - tag 不存在 → 422 INVALID_TAG
+    - tag 已软删 → 422 INVALID_TAG
+    - 已挂 5 个 tag,再加 → 422 TAG_LIMIT_EXCEEDED
+    - draft thread → 422 DRAFT_CANNOT_TAG
+    - 软删 thread → 404
+
+  edge:
+    - 并发同时加同 tag 2 次 → ON CONFLICT 兜底,只生效 1 次
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::attach_tag
+    - service: services/threads.py::attach_tag
+    - repository: repositories/threads.py / repositories/thread_tag.py / repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R7 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

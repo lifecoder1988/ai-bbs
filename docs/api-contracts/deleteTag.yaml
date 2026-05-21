@@ -1,0 +1,94 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: DELETE /tags/{id}
+operation_id: deleteTag
+module: tags
+openapi_ref: openapi/openapi.yaml#/paths/~1tags~1{id}/delete
+
+intent: |
+  Mod/admin 软删 tag。thread_tag 关联保留,但所有公开列表 API 按 tag.deleted_at IS NULL 过滤(领域 tag.md I3)。
+  软删后该 slug 可被新 tag 复用(与 user/board slug 不同;_index.md 软删策略)。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - tag.deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403(领域 tag BR2)
+  R2: tag.deleted_at IS NULL → 否则 404
+  R3: 写入 deleted_at = now()
+  R4: 不级联清理 thread_tag(保留关联用于审计)— 但 listBoardThreads / listTagThreads 等公开端点会按 tag.deleted_at 过滤
+
+side_effects:
+  - UPDATE tags SET deleted_at = now() WHERE id=$tag_id AND deleted_at IS NULL
+  - 写审计 audit_logs(action=tag.delete)
+  - 发布事件 tag.deleted
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: TAG_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [tags:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, tag_id, slug, trace_id, request_id]
+  metrics: [tags_delete_total{result}]
+  trace_spans: [check_role, soft_delete, emit]
+
+test_cases:
+  happy_path:
+    - moderator 软删 active tag → 200,返回 Tag(deleted_at 非空)
+
+  validation: []
+
+  authorization:
+    - 普通 user → 403
+    - 无 token → 401
+
+  business:
+    - tag 已软删 → 404
+    - tag 不存在 → 404
+
+  edge:
+    - 软删后,getTag → 404
+    - 软删后,listBoardThreads ?tag=<被删 slug> → 跳过该过滤,返回空或全部 thread(应用层决定;v1 提案:tag 不存在则按"无过滤"逻辑——更安全的做法是 listTagThreads 直接 404 该 slug;listBoardThreads 静默忽略未知 tag)
+    - 软删 tag 后,该 slug 可被新 tag 创建(与 user/board 不同)
+
+constraints:
+  layering:
+    - handler: handlers/tags.py::delete_tag
+    - service: services/tags.py::delete_tag
+    - repository: repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

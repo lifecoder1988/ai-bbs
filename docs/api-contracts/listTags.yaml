@@ -1,0 +1,92 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /tags
+operation_id: listTags
+module: tags
+openapi_ref: openapi/openapi.yaml#/paths/~1tags/get
+
+intent: |
+  公开端点。标签列表(分页)。默认按 usage_count 倒序展示热门 tag。
+  支持 ?q=<prefix> 按 name/slug 模糊匹配,?sort 切换排序键。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - cursor 可选
+    - limit 1-50,默认 20
+    - sort 可选,枚举 [usage_count, created_at, name],默认 usage_count
+    - q 可选,≤32 chars
+
+business_rules:
+  R1: 仅返回 deleted_at IS NULL 的 Tag
+  R2: ?q 同时匹配 name(ILIKE %q%)和 slug(ILIKE q%);转义 % / _
+  R3: 排序方向:usage_count DESC / created_at DESC / name ASC;以 id 作 tiebreak
+  R4: cursor 编码 (sort_value, id)
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: limit/sort/cursor/q 格式错 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [sort, q_length, result_count, trace_id, request_id]
+  metrics: [tags_list_total{result, sort}]
+  trace_spans: [decode_cursor, query, encode_cursor]
+
+test_cases:
+  happy_path:
+    - 默认 → 200,按 usage_count DESC
+    - ?sort=name → 按 name ASC
+    - ?q='te' → 200,仅含匹配 tag
+
+  validation:
+    - limit=51 → 400
+    - sort='unknown' → 400
+    - q 长度 33 → 400
+
+  authorization: []
+
+  business:
+    - 软删的 tag 不出现(R1)
+
+  edge:
+    - q='%' / '_' 含通配符 → 转义后字面匹配(R2)
+    - 无任何 tag → 200 + 空数组
+
+constraints:
+  layering:
+    - handler: handlers/tags.py::list_tags
+    - service: services/tags.py::list_tags
+    - repository: repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

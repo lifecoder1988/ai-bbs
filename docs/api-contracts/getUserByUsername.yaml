@@ -1,0 +1,89 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /users/{username}
+operation_id: getUserByUsername
+module: users
+openapi_ref: openapi/openapi.yaml#/paths/~1users~1{username}/get
+
+intent: |
+  公开端点,按 username 取用户公开主页(UserPublic),不含 email / status / last_login_at。
+
+preconditions:
+  - URL path 含合法 username
+
+input:
+  cross_field_rules:
+    - username path param 必须匹配 ^[a-zA-Z0-9_]+$,长度 3-32
+
+business_rules:
+  R1: 软删用户(deleted_at IS NOT NULL)返回 404(身份永久冻结但不展示主页)
+  R2: banned 用户返回 404(运营隐藏)
+  R3: suspended 用户返回 200(暂时禁言但主页公开)
+  R4: 任何情况都只返回 UserPublic 字段集合(不含 email / status / last_login_at / role-内部?- role 公开,见 schema)
+
+side_effects: []
+
+errors:
+  404: [{ code: USER_NOT_FOUND, when: R1 / R2 触发或 username 不存在 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip(公开端点,按 IP)
+  timeout: 1s
+  slo: { p50: 20ms, p95: 80ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [target_username, trace_id, request_id]
+  metrics: [users_get_public_total{result}]
+  trace_spans: [fetch_user]
+
+test_cases:
+  happy_path:
+    - 存在的 active user → 200,返回 UserPublic
+    - suspended user → 200(R3)
+
+  validation:
+    - username 含中文 → 400 INVALID_INPUT
+    - username 长度 2 → 400
+
+  authorization: []
+
+  business:
+    - 不存在的 username → 404
+    - banned user → 404(R2)
+    - 软删 user → 404(R1)
+
+  edge:
+    - username 大小写敏感(领域决策:敏感)— 'Alice' vs 'alice' 视为不同 → 404 if 不一致
+
+constraints:
+  layering:
+    - handler: handlers/users.py::get_by_username
+    - service: services/users.py::get_by_username
+    - repository: repositories/users.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - backend/src/services/users.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

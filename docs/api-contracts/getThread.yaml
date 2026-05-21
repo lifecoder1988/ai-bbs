@@ -1,0 +1,102 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /threads/{id}
+operation_id: getThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}/get
+
+intent: |
+  公开端点。主题帖详情(完整 body + author + tags)。
+  draft / hidden:仅 author 或 mod/admin 可读;其他人 404(D10,不暴露存在性)。
+  异步累加 view_count(领域 BR3,D9 隐式实现,不暴露独立 endpoint)。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - id path param 是 uuid
+
+business_rules:
+  R1: thread.deleted_at IS NOT NULL → 404 THREAD_NOT_FOUND(对所有访问者)
+  R2: thread.status='draft' 且 actor.id != thread.created_by 且 actor.role NOT IN ('moderator','admin') → 404(D10)
+  R3: thread.status='hidden' 且 actor 非 author/mod/admin → 404
+  R4: 异步累加 view_count(应用层批量提交;失败容忍,不影响响应)
+  R5: 嵌入 author = UserPublic;tags 数组(过滤 tag.deleted_at IS NULL)
+  R6: 匿名 actor(无 token)视为非 author,适用 R2/R3
+
+side_effects:
+  - 异步:UPDATE threads SET view_count = view_count + 1 WHERE id = $thread_id(可批量)
+
+errors:
+  400: [{ code: INVALID_INPUT, when: id 非 uuid }]
+  404: [{ code: THREAD_NOT_FOUND, when: R1/R2/R3 触发 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+  note: view_count 累加是副作用,但不影响响应字段 → 仍视为安全读
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 2s
+  slo: { p50: 40ms, p95: 150ms }
+
+security:
+  scopes: []
+  ownership_rule: 匿名公开;draft/hidden 仅 author/mod/admin
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [thread_id, actor_id, has_token, hide_decision, trace_id, request_id]
+  metrics:
+    - threads_get_total{result, hide_decision}
+    - threads_view_count_increment_failures_total
+  trace_spans: [fetch_thread, check_visibility, load_author_tags, enqueue_view]
+
+test_cases:
+  happy_path:
+    - 匿名访问 open thread → 200,返回完整 Thread + author + tags
+    - author 访问自己 draft → 200
+    - moderator 访问任意 hidden → 200
+    - view_count 异步累加(经过一定时延后验证)
+
+  validation:
+    - id 非 uuid → 400
+
+  authorization: []
+
+  business:
+    - 软删 thread → 404(R1)
+    - draft thread,匿名访问 → 404(R2)
+    - draft thread,非 author 普通 user → 404
+    - hidden thread,匿名访问 → 404(R3)
+    - hidden thread,作者本人 → 200
+    - hidden thread,moderator → 200
+
+  edge:
+    - view_count 累加批量队列失败 → 响应仍 200(R4 容忍)
+    - tags 中含已软删的 → 不在响应中(R5)
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::get_thread
+    - service: services/threads.py::get_thread
+    - repository: repositories/threads.py / repositories/users.py / repositories/tags.py
+  dependencies: [ViewCounterQueue]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R6 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,84 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /boards/{slug}
+operation_id: getBoard
+module: boards
+openapi_ref: openapi/openapi.yaml#/paths/~1boards~1{slug}/get
+
+intent: |
+  公开端点。按 slug 取版块详情。归档版块也可访问(只读)。软删则 404。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - slug path param 匹配 ^[a-z0-9-]+$
+
+business_rules:
+  R1: 仅返回 deleted_at IS NULL 的 Board → 否则 404 BOARD_NOT_FOUND
+  R2: is_archived=true 的 Board 仍可被读到(用于历史浏览)
+  R3: 返回的 thread_count 是冗余字段,允许 1min 延迟
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: slug 格式错 }]
+  404: [{ code: BOARD_NOT_FOUND, when: R1 触发 / slug 不存在 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 1s
+  slo: { p50: 15ms, p95: 60ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [board_id, slug, trace_id, request_id]
+  metrics: [boards_get_total{result}]
+  trace_spans: [fetch_board]
+
+test_cases:
+  happy_path:
+    - 存在 active Board → 200
+    - 归档 Board → 200(R2)
+
+  validation:
+    - slug 含大写 → 400
+
+  authorization: []
+
+  business:
+    - 不存在的 slug → 404
+    - 软删 Board → 404(R1)
+
+  edge: []
+
+constraints:
+  layering:
+    - handler: handlers/boards.py::get_board
+    - service: services/boards.py::get_board_by_slug
+    - repository: repositories/boards.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R3 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,95 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: DELETE /boards/{id}
+operation_id: deleteBoard
+module: boards
+openapi_ref: openapi/openapi.yaml#/paths/~1boards~1{id}/delete
+
+intent: |
+  admin 软删版块。不级联软删其下 Thread(领域 X-BR1),但所有公开列表会按 board.deleted_at IS NULL 过滤。
+  slug 永久占用,不释放(D3 一致)。
+
+preconditions:
+  - actor.role='admin'(board.md BR3)
+  - 目标 Board 存在且 deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role='admin' 否则 403 FORBIDDEN(moderator 不能软删 Board)
+  R2: Board deleted_at IS NULL → 否则 404 BOARD_NOT_FOUND
+  R3: SET deleted_at = now(),其他字段不变;slug 仍占用(永久冻结)
+  R4: 不级联子级(领域 X-BR1)— 但事件订阅方可决定如何下游处理
+
+side_effects:
+  - UPDATE boards SET deleted_at = now() WHERE id = $id AND deleted_at IS NULL
+  - 写审计 audit_logs(actor=actor_id, target=board_id, action=board.delete)
+  - 发布事件 board.deleted
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: BOARD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 10/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [boards:admin]
+  ownership_rule: actor.role='admin'
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, board_id, slug, trace_id, request_id]
+  metrics: [boards_delete_total{result}]
+  trace_spans: [check_role, soft_delete, emit]
+
+test_cases:
+  happy_path:
+    - admin 软删 active Board → 200,返回 Board(deleted_at 非空)
+    - 软删后 GET /boards/{slug} → 404
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+    - moderator → 403
+    - 普通 user → 403
+
+  business:
+    - Board 不存在 → 404
+    - Board 已软删 → 404
+
+  edge:
+    - 软删后,该 board.slug 不可被新 Board 复用 → 由 createBoard R2 兜底
+    - 软删后,其下 Thread 数据仍在,但 listBoardThreads 返回 404
+
+constraints:
+  layering:
+    - handler: handlers/boards.py::delete_board
+    - service: services/boards.py::delete_board
+    - repository: repositories/boards.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/board.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

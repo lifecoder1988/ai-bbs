@@ -1,0 +1,98 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: GET /threads/{id}/posts
+operation_id: listThreadPosts
+module: posts
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1posts/get
+
+intent: |
+  公开端点。列出主题帖下的回帖,按 created_at 升序,分页。
+  对普通访问者:hidden / 软删的 Post 以 placeholder 形式返回(占位"[已隐藏]" / "[已删除]"),保留楼层连续性。
+  对 author/mod/admin:返回真实 body。
+
+preconditions: []
+
+input:
+  cross_field_rules:
+    - cursor 可选
+    - limit 1-50,默认 20
+
+business_rules:
+  R1: thread 必须存在且 deleted_at IS NULL → 否则 404 THREAD_NOT_FOUND
+  R2: thread.status='draft':仅 author/mod/admin 可访问 → 否则 404(D10 隐藏存在性)
+  R3: thread.status='hidden':仅 author/mod/admin 可访问 → 否则 404
+  R4: 对每条 Post,if (post.status='hidden' OR post.deleted_at IS NOT NULL) AND actor 非 post.author/mod/admin:
+        替换 body = "[已隐藏]" 或 "[已删除]";保留 id/created_at/created_by 等元信息
+        领域 post.md BR3 一致
+  R5: 排序:created_at ASC, id ASC(稳定 tiebreak)
+  R6: 嵌入 author = UserPublic;parent_preview 若 parent_post_id 非空且 parent 仍可读
+  R7: cursor 编码 (created_at, id)
+
+side_effects: []
+
+errors:
+  400: [{ code: INVALID_INPUT, when: limit/cursor 格式错 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R1/R2/R3 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 120/min/ip
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点 + 角色感知 placeholder)
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [thread_id, actor_id, result_count, placeholder_count, trace_id, request_id]
+  metrics: [posts_list_thread_total{result}]
+  trace_spans: [check_thread_visibility, query_posts, mask_hidden, batch_load_author, encode_cursor]
+
+test_cases:
+  happy_path:
+    - 匿名访问 open thread 的 posts → 200,hidden/软删的 Post 以 placeholder 返回
+    - moderator 访问 → 200,所有 Post 真实 body
+    - author 访问自己的 hidden Post → 真实 body
+
+  validation:
+    - limit=51 → 400
+
+  authorization: []
+
+  business:
+    - thread 不存在 → 404
+    - thread.status='draft',匿名访问 → 404
+    - thread.status='hidden',非授权者 → 404
+
+  edge:
+    - hidden post 的 author 是当前 actor 自己 → 看到真实 body(R4)
+    - parent_post 已隐藏 → parent_preview body 占位"[已隐藏]"
+
+constraints:
+  layering:
+    - handler: handlers/posts.py::list_thread_posts
+    - service: services/posts.py::list_thread_posts
+    - repository: repositories/posts.py / repositories/threads.py / repositories/users.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/post.md
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R7 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

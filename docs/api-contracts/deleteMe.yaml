@@ -1,0 +1,104 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: DELETE /users/me
+operation_id: deleteMe
+module: users
+openapi_ref: openapi/openapi.yaml#/paths/~1users~1me/delete
+
+intent: |
+  自助注销账号:软删自己。body 必须含 password 做二次确认。注销后所有 refresh_token 被吊销;username/email 永久冻结。
+
+preconditions:
+  - 调用者持有有效 access_token
+  - body 含 password,匹配当前用户密码 hash
+  - 不是"最后一个 active admin"(领域 user.md I6:最后一个未软删的 admin 不可被软删)
+
+input:
+  cross_field_rules:
+    - password 必填
+
+business_rules:
+  R1: 校验 body.password 与 users.password_hash 匹配 → 否则 403 INVALID_PASSWORD
+  R2: 若 actor.role='admin' 且 SELECT COUNT(*) FROM users WHERE role='admin' AND deleted_at IS NULL = 1 → 403 LAST_ADMIN_PROTECTED(领域 I6)
+  R3: 软删:SET deleted_at = now();其他字段保留(username/email 仍占,D3 永久冻结)
+  R4: 吊销该 user 全部 refresh_token(revoked_at = now())
+  R5: 不级联软删用户内容(领域 X-BR1);列表 API 自动按作者状态过滤展示"[已注销]"
+
+side_effects:
+  - UPDATE users SET deleted_at = now() WHERE id = $actor_id
+  - UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $actor_id AND revoked_at IS NULL
+  - 写审计 audit_logs(actor=user_id, target=user_id, action=user.delete)
+  - 发布事件 user.deleted
+
+errors:
+  400: [{ code: INVALID_INPUT, when: body 缺 password / 含未声明字段 }]
+  401: [{ code: UNAUTHENTICATED, when: 无 token }]
+  403:
+    - { code: INVALID_PASSWORD, when: R1 }
+    - { code: LAST_ADMIN_PROTECTED, when: R2 }
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: false
+  ttl: -
+  note: 已软删的用户 access_token 会先于本接口在 401 校验时被拒,因此实际幂等
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 3/h/user
+  timeout: 3s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: []
+  ownership_rule: actor.id == user.id
+  pii_fields: [password(仅 hash 比对,不入日志)]
+  audit: true
+
+observability:
+  log_fields: [user_id, trace_id, request_id]
+  metrics: [users_delete_me_total{result, reason}]
+  trace_spans: [verify_password, check_last_admin, soft_delete, revoke_tokens, emit]
+
+test_cases:
+  happy_path:
+    - active user 正确 password → 200,返回 UserPrivate(deleted_at 非空)
+    - 注销后 refresh_token 全部 revoked
+
+  validation:
+    - body 缺 password → 400
+    - body 含未声明字段 → 400
+
+  authorization:
+    - 无 token → 401
+
+  business:
+    - password 错 → 403 INVALID_PASSWORD
+    - 当前 actor 是最后一个 active admin → 403 LAST_ADMIN_PROTECTED
+    - 存在多个 active admin,其一注销 → 200(R2 不触发)
+
+  edge:
+    - 注销后用旧 access_token 调任意端点 → 401(应用层校验 deleted_at)
+    - 注销后同 username 试图新注册 → 409 USERNAME_TAKEN(永久冻结)
+
+constraints:
+  layering:
+    - handler: handlers/users.py::delete_me
+    - service: services/users.py::delete_me
+    - repository: repositories/users.py / repositories/refresh_tokens.py
+  dependencies: [PasswordHasher, AuditService, EventBus]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - backend/src/services/users.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

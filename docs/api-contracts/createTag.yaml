@@ -1,0 +1,101 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /tags
+operation_id: createTag
+module: tags
+openapi_ref: openapi/openapi.yaml#/paths/~1tags/post
+
+intent: |
+  任意 active user 可创建新 Tag(领域 tag.md BR1)。slug 采用 partial UNIQUE(允许软删后复用,见 _index.md 软删策略)。
+
+preconditions:
+  - actor 持有有效 access_token,user.status='active' 且未软删
+
+input:
+  cross_field_rules:
+    - slug 2-32 chars,正则 ^[a-z0-9-]+$
+    - name 1-50 chars
+    - description ≤ 200(可选)
+    - 未声明字段 400
+
+business_rules:
+  R1: actor.status='active' AND deleted_at IS NULL 否则 403 ACCOUNT_DISABLED
+  R2: slug 唯一(WHERE deleted_at IS NULL)否则 409 TAG_SLUG_TAKEN(领域 tag I1;**注:与 username/board.slug 永久冻结不同,tag.slug 软删后允许复用**)
+  R3: name trim 非空,否则 400
+  R4: created_by = actor.id;usage_count 初始 0
+
+side_effects:
+  - INSERT tags(...)
+  - 写审计 audit_logs(actor=actor_id, target=tag_id, action=tag.create)
+  - 发布事件 tag.created
+
+errors:
+  400: [{ code: INVALID_INPUT, when: slug/name 格式错 / 含未声明字段 / R3 }]
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: ACCOUNT_DISABLED, when: R1 }]
+  409: [{ code: TAG_SLUG_TAKEN, when: R2(仅 active tag) }]
+  429: [{ code: RATE_LIMITED, when: 同 user 超 30/min }]
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: true
+  ttl: 24h
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [tags:write]
+  ownership_rule: actor.status='active'
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, tag_id, slug, trace_id, request_id]
+  metrics: [tags_create_total{result}]
+  trace_spans: [check_actor, check_slug, write_db, emit]
+
+test_cases:
+  happy_path:
+    - active user 创建 {slug:'tech', name:'技术'} → 201,usage_count=0
+
+  validation:
+    - slug 含大写 → 400
+    - slug 长度 1 → 400
+    - name 仅空格 → 400(R3)
+    - body 含 usage_count → 400
+
+  authorization:
+    - suspended user → 403 ACCOUNT_DISABLED
+    - 无 token → 401
+
+  business:
+    - slug='tech' 已被 active tag 使用 → 409 TAG_SLUG_TAKEN
+    - slug='tech' 历史使用过、已软删 → 201 创建成功(与 user/board 不同,tag 允许复用)
+
+  edge:
+    - 并发同 slug 创建 → DB partial UNIQUE 兜底,后到的 409
+    - 同 Idempotency-Key 24h 重复 → 返回首次结果
+
+constraints:
+  layering:
+    - handler: handlers/tags.py::create_tag
+    - service: services/tags.py::create_tag
+    - repository: repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

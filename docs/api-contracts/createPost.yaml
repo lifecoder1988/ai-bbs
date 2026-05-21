@@ -1,0 +1,129 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /threads/{id}/posts
+operation_id: createPost
+module: posts
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1posts/post
+
+intent: |
+  在主题帖下创建回帖。可选 parent_post_id 形成 quote 引用(扁平,非递归)。
+  创建后触发 3 类通知(thread_reply / post_reply / mention),由 notification.md I6 去重。
+
+preconditions:
+  - actor 持有有效 access_token,user.status='active' 且未软删
+  - thread.deleted_at IS NULL,thread.status='open'(领域 thread I1)
+  - 若 thread.status='hidden':actor 必须是 author/mod/admin
+  - 若提供 parent_post_id:必须存在、未软删,且同 thread
+
+input:
+  cross_field_rules:
+    - body 1-20000 chars
+    - parent_post_id 可选 uuid
+    - 未声明字段 400
+
+business_rules:
+  R1: actor.status='active' AND deleted_at IS NULL 否则 403 ACCOUNT_DISABLED
+  R2: thread.deleted_at IS NULL → 否则 404
+  R3: thread.status='open' 否则 → status='draft' / 'locked' / 'hidden' 时返回 403 THREAD_NOT_OPEN(领域 I1)
+       注:hidden 对作者/mod/admin 可访问详情但仍**不能发 Post**(状态机隔离)
+  R4: parent_post_id 若提供:parent.thread_id == 当前 thread_id AND parent.deleted_at IS NULL,否则 422 INVALID_PARENT(领域 I2)
+  R5: body 中解析 @username,提取去重列表,上限 10(领域 post I8 超出截断)
+  R6: 创建后异步更新 thread.post_count + 1 与 thread.last_post_at = now()
+  R7: 通知触发顺序:thread_reply(给 thread.author)→ post_reply(给 parent.author,若有)→ mention(每个 @user)
+       — 各自非 actor 本人 — notification.md I6(1h 同 recipient+type+target+actor 去重)由 DB UNIQUE 兜底
+  R8: created_by = actor.id
+
+side_effects:
+  - INSERT posts(...)
+  - 异步:UPDATE threads SET post_count = post_count + 1, last_post_at = now() WHERE id=$thread_id
+  - 写审计 audit_logs(action=post.create)
+  - 发布事件 post.created
+  - 触发 Notification 链(thread_reply / post_reply / mention)
+
+errors:
+  400: [{ code: INVALID_INPUT, when: body 缺 / 格式错 / 含未声明字段 }]
+  401: [{ code: UNAUTHENTICATED }]
+  403:
+    - { code: ACCOUNT_DISABLED, when: R1 }
+    - { code: THREAD_NOT_OPEN, when: R3 }
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+  422:
+    - { code: INVALID_PARENT, when: R4 }
+  429: [{ code: RATE_LIMITED, when: 同 user 超 30/min }]
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: true
+  ttl: 24h
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 3s
+  slo: { p50: 80ms, p95: 300ms }
+
+security:
+  scopes: [posts:write]
+  ownership_rule: actor.status='active'
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, post_id, parent_post_id, mention_count, trace_id, request_id]
+  metrics: [posts_create_total{result, reason}]
+  trace_spans: [check_actor, check_thread, validate_parent, parse_mentions, write_post, emit, dispatch_notifications]
+
+test_cases:
+  happy_path:
+    - active user 在 open thread 回帖 → 201,thread.post_count +1,last_post_at 更新
+    - 带 parent_post_id 形成 quote → 201,parent_preview 嵌入
+    - body 含 @alice @bob → 触发 2 个 mention 通知 + 1 个 thread_reply 通知
+
+  validation:
+    - body 缺失 → 400
+    - body 长度 20001 → 400
+    - body 含未声明字段 → 400
+    - parent_post_id 非 uuid → 400
+
+  authorization:
+    - 无 token → 401
+    - suspended user → 403 ACCOUNT_DISABLED
+    - banned user → 403
+
+  business:
+    - thread 不存在 → 404
+    - thread 软删 → 404
+    - thread.status='locked' → 403 THREAD_NOT_OPEN
+    - thread.status='draft' → 403 THREAD_NOT_OPEN(I1)
+    - thread.status='hidden' 且 actor 是 author → 403 THREAD_NOT_OPEN(R3 不允许在 hidden 下发 post,即便 author)
+    - parent_post_id 属于另一 thread → 422 INVALID_PARENT
+    - parent_post 已软删 → 422 INVALID_PARENT
+
+  edge:
+    - body 含 11 个 @mention → 触发前 10 个通知,第 11 个截断(R5)
+    - @nonexistent 用户 → 不触发该 mention 通知(领域 post.md BR2)
+    - actor 是 thread.author 自己回帖 → 不通知自己(notification I2)
+    - 同 Idempotency-Key 24h 内重复 → 返回首次结果
+
+constraints:
+  layering:
+    - handler: handlers/posts.py::create_post
+    - service: services/posts.py::create_post
+    - repository: repositories/posts.py / repositories/threads.py / repositories/users.py
+  dependencies: [NotificationService, EventBus, MentionParser]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/post.md
+  - docs/domain/thread.md
+  - docs/domain/notification.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R8 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

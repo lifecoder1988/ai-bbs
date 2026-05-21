@@ -1,0 +1,111 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /auth/login
+operation_id: loginUser
+module: auth
+openapi_ref: openapi/openapi.yaml#/paths/~1auth~1login/post
+
+intent: |
+  公开端点。以 username 或 email + password 登录,返回 AuthResponse(UserPrivate + TokenPair)。
+  失败返回统一 INVALID_CREDENTIALS(不暴露"用户存在但密码错")。
+
+preconditions:
+  - identifier 对应的 User 存在、status='active'、deleted_at IS NULL
+
+input:
+  cross_field_rules:
+    - identifier 必填,长度 ≥ 3
+    - password 必填,长度 ≥ 1
+    - 未声明字段直接 400
+
+business_rules:
+  R1: 同一 identifier 视为 username,若失败再以 email 匹配
+  R2: 密码 hash 比对失败 → 401 INVALID_CREDENTIALS(不区分用户不存在 vs 密码错)
+  R3: 用户 status IN ('suspended','banned') 或 deleted_at IS NOT NULL → 403 ACCOUNT_DISABLED
+  R4: 登录成功后更新 last_login_at = now()(异步)
+  R5: 颁发 access_token(15min)+ refresh_token(30d),refresh_token 入库
+
+side_effects:
+  - UPDATE users SET last_login_at = now() WHERE id = $id(可异步)
+  - INSERT refresh_tokens(...)
+  - 写审计 audit_logs(actor=user_id, action=user.login)
+  - 发布事件 user.logged_in
+
+errors:
+  400: [{ code: INVALID_INPUT, when: body 缺字段 / 含未声明字段 }]
+  401: [{ code: INVALID_CREDENTIALS, when: R2 }]
+  403: [{ code: ACCOUNT_DISABLED, when: R3 }]
+  429: [{ code: RATE_LIMITED, when: 同 ip+identifier 超 5/min }]
+
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 5/min/(ip+identifier)
+  timeout: 2s
+  slo: { p50: 80ms, p95: 300ms }
+
+security:
+  scopes: []
+  ownership_rule: (公开端点)
+  pii_fields: [identifier, ip, user_agent]
+  audit: true
+
+observability:
+  log_fields: [user_id, ip, user_agent, trace_id, request_id, login_failure_reason]
+  metrics:
+    - auth_login_total{result, reason}
+    - auth_login_duration_seconds
+  trace_spans: [lookup_user, verify_password, issue_tokens]
+
+test_cases:
+  happy_path:
+    - 正确 username + password → 200,返回 AuthResponse
+    - 正确 email + password → 200(R1)
+    - last_login_at 已更新
+
+  validation:
+    - body 缺 identifier → 400
+    - body 缺 password → 400
+
+  authorization: []
+
+  business:
+    - 错密码 → 401 INVALID_CREDENTIALS
+    - 不存在的 identifier → 401(不区分 R2)
+    - suspended 用户登录 → 403 ACCOUNT_DISABLED
+    - banned 用户登录 → 403
+    - 软删用户登录 → 403
+
+  edge:
+    - 大小写差异:username='Alice' 实际 'alice' → 应用层决定大小写敏感(v1:大小写敏感)
+    - 同 ip+identifier 超 5/min → 429
+    - 用户 status 在 token 颁发瞬间被改 → 接受(本次成功),下次需 refresh 时由 access_token 校验拦截
+
+constraints:
+  layering:
+    - handler: handlers/auth.py::login
+    - service: services/auth.py::login_user
+    - repository: repositories/users.py / repositories/refresh_tokens.py
+  dependencies: [PasswordHasher, JWTService, EventBus, AuditService]
+  naming: [继承 CLAUDE.md]
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+  - backend/src/services/auth.py
+  - backend/src/handlers/auth.py
+  - backend/tests/unit/test_login.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码中均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

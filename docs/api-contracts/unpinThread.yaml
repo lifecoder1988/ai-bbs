@@ -1,0 +1,92 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /threads/{id}/unpin
+operation_id: unpinThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1unpin/post
+
+intent: |
+  Mod/admin 取消置顶。幂等。任何 status 都可调用(用于解除已置顶 thread 状态切换至非 open 后的清理)。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - thread.deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403
+  R2: thread.deleted_at IS NULL → 否则 404
+  R3: thread.is_pinned=true → 切换为 false,触发事件
+  R4: thread.is_pinned=false → 幂等
+  R5: 任何 status 都允许 unpin(防御性,清理孤立 is_pinned 标志)
+
+side_effects:
+  - UPDATE threads SET is_pinned=false, updated_at=now() WHERE id=$thread_id AND is_pinned=true
+  - 仅在变化时:写审计 audit_logs(action=thread.unpin)
+  - 仅在变化时:发布事件 thread.unpinned
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [threads:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, was_changed, trace_id, request_id]
+  metrics: [threads_unpin_total{result, was_changed}]
+  trace_spans: [check_role, unpin, emit]
+
+test_cases:
+  happy_path:
+    - moderator unpin pinned thread → 200,is_pinned=false
+    - 重复 unpin 已 false → 200(R4)
+    - unpin locked thread(原 pinned=true 被 lock 后保留 — 但 hideThread 会重置 is_pinned;lockThread 不会;此处允许清理)→ 200
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+    - 普通 user → 403
+
+  business:
+    - 软删 thread → 404
+
+  edge: []
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::unpin_thread
+    - service: services/threads.py::unpin_thread
+    - repository: repositories/threads.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

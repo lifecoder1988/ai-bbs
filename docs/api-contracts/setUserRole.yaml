@@ -1,0 +1,105 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: PUT /admin/users/{id}/role
+operation_id: setUserRole
+module: users
+openapi_ref: openapi/openapi.yaml#/paths/~1admin~1users~1{id}~1role/put
+
+intent: |
+  Admin 升降用户角色(user / moderator / admin)。受领域 I6 保护:最后一个未软删的 admin 不可被降级。
+
+preconditions:
+  - 调用者持有有效 access_token,role='admin'
+  - target user 存在(含已 banned;不含 deleted_at IS NOT NULL)
+
+input:
+  cross_field_rules:
+    - body.role 必填,枚举 [user, moderator, admin]
+    - 未声明字段直接 400
+
+business_rules:
+  R1: actor.role='admin' 否则 403 FORBIDDEN
+  R2: target user 必须未软删 → 否则 404 USER_NOT_FOUND
+  R3: actor 不可对自己 setRole → 403 SELF_TARGET_NOT_ALLOWED
+  R4: 若 target.role='admin' 且 new_role != 'admin'(降级),且 SELECT COUNT(*) FROM users WHERE role='admin' AND deleted_at IS NULL = 1 → 422 LAST_ADMIN_PROTECTED(领域 I6)
+  R5: 同 role 写入幂等(返回 200,不发事件)
+
+side_effects:
+  - UPDATE users SET role = $new, updated_at = now() WHERE id = $target_id
+  - 写审计 audit_logs(actor=actor_id, target=target_id, action=user.set_role, details={from, to})
+  - 发布事件 user.role_changed
+
+errors:
+  400: [{ code: INVALID_INPUT, when: role 非枚举 / 含未声明字段 }]
+  401: [{ code: UNAUTHENTICATED, when: 无 token }]
+  403:
+    - { code: FORBIDDEN, when: R1 }
+    - { code: SELF_TARGET_NOT_ALLOWED, when: R3 }
+  404: [{ code: USER_NOT_FOUND, when: R2 }]
+  422: [{ code: LAST_ADMIN_PROTECTED, when: R4 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [users:admin]
+  ownership_rule: actor.role='admin' 且 actor.id != target.id
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, target_id, from_role, to_role, trace_id, request_id]
+  metrics: [users_set_role_total{result, from, to}]
+  trace_spans: [check_role, check_last_admin, update_user, emit]
+
+test_cases:
+  happy_path:
+    - admin 把 user 升为 moderator → 200
+    - admin 把 moderator 升为 admin → 200
+    - admin 把 moderator 降为 user → 200
+    - 重复写入 admin → admin → 200(R5)
+
+  validation:
+    - body 缺 role → 400
+    - body.role='superadmin' → 400
+
+  authorization:
+    - moderator 调用 → 403(R1)
+    - user 调用 → 403(R1)
+    - admin 改自己 → 403 SELF_TARGET_NOT_ALLOWED(R3)
+
+  business:
+    - target user 已软删 → 404
+    - 系统仅 1 个 admin,降级该 admin → 422 LAST_ADMIN_PROTECTED(R4)
+    - 系统有 2 个 admin,降级其一 → 200
+
+  edge:
+    - 把 banned admin 降为 user(banned admin 仍计入 I4 admin 数量)→ 若仅此一个 admin → 422
+
+constraints:
+  layering:
+    - handler: handlers/users.py::set_role
+    - service: services/users.py::set_user_role
+    - repository: repositories/users.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/user.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

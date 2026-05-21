@@ -1,0 +1,99 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /auth/logout
+operation_id: logoutUser
+module: auth
+openapi_ref: openapi/openapi.yaml#/paths/~1auth~1logout/post
+
+intent: |
+  注销当前 session:吊销 body 中传入的 refresh_token。需带有效 access_token 证明身份。
+  返回 204 无内容。
+
+preconditions:
+  - 调用者持有有效 access_token
+  - body 含 refresh_token 字符串
+
+input:
+  cross_field_rules:
+    - refresh_token 必填
+    - refresh_token 必须属于当前 access_token 对应的 user_id(否则 401)
+    - 未声明字段直接 400
+
+business_rules:
+  R1: refresh_token 必须存在于 refresh_tokens 表;若不存在或已 revoked → 204(幂等)
+  R2: refresh_token 解析后 user_id 必须等于 access_token 携带的 actor_id → 否则 401 UNAUTHENTICATED
+  R3: 标记该 refresh_token revoked_at = now()(若已 revoked 则无操作)
+
+side_effects:
+  - UPDATE refresh_tokens SET revoked_at = now() WHERE jti = $jti AND user_id = $actor_id
+  - 写审计 audit_logs(actor=user_id, action=user.logout)
+
+errors:
+  400: [{ code: INVALID_INPUT, when: body 缺字段 / 含未声明字段 }]
+  401:
+    - { code: UNAUTHENTICATED, when: 无 access_token / token 失效 }
+    - { code: UNAUTHENTICATED, when: R2 触发(refresh_token 不属于当前 actor) }
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 60/min/user
+  timeout: 1s
+  slo: { p50: 20ms, p95: 80ms }
+
+security:
+  scopes: []
+  ownership_rule: actor.id == refresh_token.user_id
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [user_id, jti, trace_id, request_id]
+  metrics:
+    - auth_logout_total{result}
+  trace_spans: [verify_ownership, revoke_token]
+
+test_cases:
+  happy_path:
+    - 持有合法 access + body 含合法 refresh → 204,refresh_token 已 revoked
+    - 二次同 token logout → 204(R1 幂等)
+
+  validation:
+    - body 缺 refresh_token → 400
+
+  authorization:
+    - 无 access_token → 401
+    - access_token 与 refresh_token user_id 不一致 → 401 UNAUTHENTICATED
+
+  business:
+    - refresh_token 不存在 → 204(幂等,不暴露存在性)
+
+  edge:
+    - 已 revoked 的 token 再 logout → 204
+
+constraints:
+  layering:
+    - handler: handlers/auth.py::logout
+    - service: services/auth.py::logout_user
+    - repository: repositories/refresh_tokens.py
+  dependencies: [JWTService, AuditService]
+
+context_files:
+  - openapi/openapi.yaml
+  - backend/src/services/auth.py
+  - backend/src/handlers/auth.py
+  - backend/tests/unit/test_logout.py
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R3 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

@@ -1,0 +1,91 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /posts/{id}/unhide
+operation_id: unhidePost
+module: posts
+openapi_ref: openapi/openapi.yaml#/paths/~1posts~1{id}~1unhide/post
+
+intent: |
+  Mod/admin 取消隐藏 Post(hidden → visible)。作者本人不可 unhide(防止滥用,需经审核)。
+
+preconditions:
+  - actor.role IN ('moderator', 'admin')
+  - post.deleted_at IS NULL
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.role IN ('moderator','admin') 否则 403(作者不可,与 hide 不对称)
+  R2: post.deleted_at IS NULL → 否则 404
+  R3: post.status='hidden' → 切换到 'visible'
+  R4: post.status='visible' → 幂等
+
+side_effects:
+  - UPDATE posts SET status='visible', updated_at=now() WHERE id=$post_id AND status='hidden'
+  - 仅在变化时:写审计 audit_logs(action=post.unhide)
+  - 仅在变化时:发布事件 post.status_changed(from=hidden, to=visible)
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: POST_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [posts:moderate]
+  ownership_rule: actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, post_id, was_changed, trace_id, request_id]
+  metrics: [posts_unhide_total{result, was_changed}]
+  trace_spans: [check_role, unhide, emit]
+
+test_cases:
+  happy_path:
+    - moderator unhide hidden post → 200
+    - 重复 unhide 已 visible → 200(R4)
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+    - author 自己 unhide 自己的 hidden → 403(R1)
+    - 普通 user → 403
+
+  business:
+    - 软删 post → 404
+
+  edge: []
+
+constraints:
+  layering:
+    - handler: handlers/posts.py::unhide_post
+    - service: services/posts.py::unhide_post
+    - repository: repositories/posts.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/post.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

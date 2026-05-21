@@ -1,0 +1,99 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: DELETE /threads/{id}/tags/{tag_id}
+operation_id: detachThreadTag
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}~1tags~1{tag_id}/delete
+
+intent: |
+  从主题帖移除某 tag。author 或 mod/admin 可触发。
+  幂等:若该 tag 未挂或已被移除,返回 200(不报 404)。
+
+preconditions:
+  - actor.id == thread.created_by OR actor.role IN ('moderator','admin')
+  - thread.deleted_at IS NULL
+  - tag_id path 是 uuid
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: actor.id == thread.created_by OR actor.role IN ('moderator','admin') 否则 403
+  R2: thread.deleted_at IS NULL → 否则 404 THREAD_NOT_FOUND
+  R3: 不论 thread_tag 是否存在该 (thread_id, tag_id),操作幂等返回 200
+  R4: 实际移除时异步更新 tag.usage_count - 1
+
+side_effects:
+  - DELETE FROM thread_tag WHERE thread_id=$id AND tag_id=$tag_id
+  - 仅在实际删除时:UPDATE tags SET usage_count = usage_count - 1 WHERE id=$tag_id(异步)
+  - 仅在实际删除时:写审计 audit_logs(action=thread.untag)
+  - 仅在实际删除时:发布事件 thread.untagged
+
+errors:
+  400: [{ code: INVALID_INPUT, when: tag_id 非 uuid }]
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: none
+
+performance:
+  rate_limit: 60/min/user
+  timeout: 1s
+  slo: { p50: 30ms, p95: 120ms }
+
+security:
+  scopes: [threads:write]
+  ownership_rule: actor.id == thread.created_by OR actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, tag_id, was_removed, trace_id, request_id]
+  metrics: [threads_detach_tag_total{result, was_removed}]
+  trace_spans: [check_perms, delete_link, emit]
+
+test_cases:
+  happy_path:
+    - author 移除已挂 tag → 200,返回 Thread(无该 tag)
+    - 移除未挂 tag → 200(R3 幂等,不发事件)
+    - moderator 移除他人 thread 的 tag → 200
+
+  validation:
+    - tag_id 非 uuid → 400
+
+  authorization:
+    - 普通 user → 403
+    - 无 token → 401
+
+  business:
+    - 软删 thread → 404
+    - 不存在 thread → 404
+
+  edge:
+    - tag 已软删但仍在 thread_tag 中 → 移除成功(R3 无条件移除关联表行)
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::detach_tag
+    - service: services/threads.py::detach_tag
+    - repository: repositories/threads.py / repositories/thread_tag.py / repositories/tags.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+  - docs/domain/tag.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

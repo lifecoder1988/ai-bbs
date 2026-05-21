@@ -1,0 +1,106 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: PATCH /threads/{id}
+operation_id: updateThread
+module: threads
+openapi_ref: openapi/openapi.yaml#/paths/~1threads~1{id}/patch
+
+intent: |
+  作者或 mod/admin 修改主题帖 title/body。status / is_pinned / tags 不走本端点。
+
+preconditions:
+  - actor 是 thread.created_by 或 actor.role IN ('moderator','admin')
+  - thread.deleted_at IS NULL
+  - thread.status NOT 终态(任何状态都可改,包括 draft / open / locked / hidden,只要作者/管理者有权)
+
+input:
+  cross_field_rules:
+    - 至少 1 字段(minProperties: 1)→ 否则 400
+    - title 1-200(若提供)
+    - body 1-50000(若提供)
+    - 未声明字段 400(尤其 status / is_pinned / tag_ids)
+
+business_rules:
+  R1: actor.id == thread.created_by OR actor.role IN ('moderator','admin') 否则 403 FORBIDDEN(领域 thread I7)
+  R2: thread.deleted_at IS NULL → 否则 404 THREAD_NOT_FOUND
+  R3: status / is_pinned / tags 不可改(R 由 schema additionalProperties: false 兜底)
+  R4: 写入 updated_at = now()
+  R5: 不重置 status(即使从 draft 中改 body,仍 draft;publish 走 publishThread)
+
+side_effects:
+  - UPDATE threads SET title=?, body=?, updated_at=now() WHERE id=$thread_id
+  - 写审计 audit_logs(actor=actor_id, target=thread_id, action=thread.update, changed_fields=[...])
+  - 发布事件 thread.updated
+
+errors:
+  400: [{ code: INVALID_INPUT, when: 空 body / 含未声明字段 / 格式错 }]
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R1 }]
+  404: [{ code: THREAD_NOT_FOUND, when: R2 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+  note: 同 thread 并发 PATCH 仅一个成功,版本号或 updated_at 校验;另一返回 409 CONCURRENT_UPDATE(留扩展;v1 简化不返回 409,后者覆盖)
+
+performance:
+  rate_limit: 30/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+security:
+  scopes: [threads:write]
+  ownership_rule: actor.id == thread.created_by OR actor.role IN ('moderator','admin')
+  pii_fields: []
+  audit: true
+
+observability:
+  log_fields: [actor_id, thread_id, changed_fields, trace_id, request_id]
+  metrics: [threads_update_total{result}]
+  trace_spans: [fetch_thread, check_perms, update, emit]
+
+test_cases:
+  happy_path:
+    - author 改 title → 200
+    - author 改 body → 200
+    - moderator 改他人 thread → 200
+    - draft 状态下 author 改 body → 200,status 仍 draft(R5)
+
+  validation:
+    - 空 body → 400
+    - body 含 status → 400
+    - title 长度 0 → 400
+
+  authorization:
+    - 非 author 普通 user → 403
+    - 无 token → 401
+
+  business:
+    - 软删 thread → 404
+    - 不存在 thread → 404
+
+  edge:
+    - thread 已 locked,作者改 body → 200(I7 允许)
+    - thread 已 hidden,作者改 body → 200(允许)
+
+constraints:
+  layering:
+    - handler: handlers/threads.py::update_thread
+    - service: services/threads.py::update_thread
+    - repository: repositories/threads.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/thread.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R5 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

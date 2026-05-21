@@ -1,0 +1,160 @@
+status: confirmed
+confirmed_at: 2026-05-21
+implemented_at: null
+
+# --- 1. 标识 ---
+operation: POST /projects/{project_id}/tasks
+operation_id: createTask
+module: tasks
+openapi_ref: openapi/openapi.yaml#/paths/~1projects~1{project_id}~1tasks/post
+
+# --- 2. 业务语义 ---
+intent: |
+  在指定项目下创建一个新任务。创建者自动成为 created_by。
+  任务初始状态为 'todo',可立即指派 assignee 或留空。
+
+# --- 3. 前置条件 ---
+preconditions:
+  - 调用者已通过 Bearer Token 认证
+  - project_id 对应的 Project 存在且未软删
+  - 调用者对该 Project 有写权限(v1: 项目 owner)
+
+# --- 4. 输入约束 ---
+input:
+  cross_field_rules:
+    - title 必填,长度 1-200
+    - description 可选,长度 ≤ 10000
+    - priority 默认 medium
+    - due_date 必须 >= today(允许等于今天)
+    - assignee_id 如提供,必须是已存在且未删除的 User
+    - 未声明字段直接 400
+
+# --- 5. 业务规则 ---
+business_rules:
+  R1: title 经 trim 后非空,否则 400 INVALID_INPUT
+  R2: due_date 不可早于今天,否则 422 INVALID_DUE_DATE
+  R3: assignee_id 如提供,必须是有效 User(领域 I2),否则 422 INVALID_ASSIGNEE
+  R4: 新任务 status 强制为 'todo',即使请求体含 status 也忽略
+  R5: 单个 Project 内未完结(todo + in_progress)任务上限 1000,超出 422 PROJECT_TASK_LIMIT
+
+# --- 6. 副作用 ---
+side_effects:
+  - 写入 tasks 表
+  - 写审计日志 audit_logs(actor=created_by, target=task_id, action=task.create)
+  - 发布事件 task.created(payload: task_id, project_id, created_by)
+  - 失效缓存 project_tasks:{project_id}
+  - 若有 assignee,发布事件 task.assigned
+
+# --- 7. 错误 ---
+errors:
+  400:
+    - { code: INVALID_INPUT, when: title 空 / 含未声明字段 / 字段格式错 }
+  401:
+    - { code: UNAUTHENTICATED, when: 无 token }
+  403:
+    - { code: FORBIDDEN, when: 调用者不是 Project owner }
+  404:
+    - { code: PROJECT_NOT_FOUND, when: project_id 不存在或已软删 }
+  422:
+    - { code: INVALID_DUE_DATE, when: R2 触发 }
+    - { code: INVALID_ASSIGNEE, when: R3 触发 }
+    - { code: PROJECT_TASK_LIMIT, when: R5 触发 }
+  429:
+    - { code: RATE_LIMITED, when: 超 60/min/user }
+
+# --- 8. 幂等性 ---
+idempotency:
+  is_idempotent: false
+  supports_idempotency_key: true
+  ttl: 24h
+concurrency:
+  strategy: none
+
+# --- 9. 性能 ---
+performance:
+  rate_limit: 60/min/user
+  timeout: 2s
+  slo: { p50: 50ms, p95: 200ms }
+
+# --- 10. 安全 ---
+security:
+  scopes: [tasks:write]
+  ownership_rule: actor.id == project.owner_id
+  pii_fields: []
+  audit: true
+
+# --- 11. 可观测 ---
+observability:
+  log_fields: [actor_id, project_id, task_id, trace_id, request_id]
+  metrics:
+    - tasks_create_total{result, reason}
+    - tasks_create_duration_seconds
+  trace_spans: [validate_input, check_project_access, check_task_limit, write_db, emit_events]
+
+# --- 12. 测试 ---
+test_cases:
+  happy_path:
+    - owner 创建带 title 的最小任务 → 200,返回 Task,status=todo
+    - owner 创建带完整字段(title/desc/priority/due_date/assignee_id) → 200
+    - 创建任务事件已发布
+
+  validation:
+    - 无 body → 400
+    - body 含未声明字段(如 status) → 400
+    - title 为空字符串 → 400
+    - title 长度 201 → 400
+    - description 长度 10001 → 400
+    - due_date 格式非法 → 400
+    - priority 非法枚举 → 400
+
+  authorization:
+    - 无 token → 401
+    - 非 owner 用户调用 → 403
+    - admin 跨项目 owner(v1 不支持)→ 403
+
+  business:
+    - due_date 是昨天 → 422 INVALID_DUE_DATE
+    - assignee_id 是已软删 user → 422 INVALID_ASSIGNEE
+    - Project 内已有 1000 个未完结任务,再创建 → 422 PROJECT_TASK_LIMIT
+    - 请求体含 status=done → 422(R4 忽略并 enforce status=todo)
+
+  edge:
+    - project_id 不存在 → 404 PROJECT_NOT_FOUND
+    - project 已软删 → 404
+    - 同 Idempotency-Key 24h 内重复 → 返回首次结果,不重复写
+    - 超 60/min → 429
+
+# --- 13. 约束 ---
+constraints:
+  layering:
+    - handler: handlers/tasks.py::create_task
+    - service: services/tasks.py::create_task
+    - repository: repositories/tasks.py / repositories/projects.py(读 owner)
+  dependencies:
+    - EventBus.publish
+    - AuditService.log
+    - CacheService.invalidate
+
+# --- 14. 上下文 ---
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/task.md
+  - docs/domain/project.md
+  - backend/src/services/tasks.py
+  - backend/src/repositories/tasks.py
+  - backend/src/repositories/projects.py
+  - backend/src/handlers/tasks.py
+  - backend/tests/unit/test_create_task.py
+
+do_not_touch:
+  - openapi/openapi.yaml(只能由 api-design 改)
+  - backend/migrations/(只能新增)
+  - backend/src/core/auth.py
+
+# --- 15. 完成 ---
+done_when:
+  - 5 类共 ~20 个 test_cases 全过
+  - make backend-verify 全过
+  - R1-R5 在 services/tasks.py 中均有 # R<n> 注释
+  - schemathesis 跑 createTask 全过
+  - 实现总结已输出

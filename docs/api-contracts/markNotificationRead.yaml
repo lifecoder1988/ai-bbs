@@ -1,0 +1,92 @@
+status: implemented
+confirmed_at: 2026-05-21
+implemented_at: 2026-05-21
+
+operation: POST /notifications/{id}/read
+operation_id: markNotificationRead
+module: notifications
+openapi_ref: openapi/openapi.yaml#/paths/~1notifications~1{id}~1read/post
+
+intent: |
+  把当前用户的单条通知标记为已读(read_at = now())。幂等。
+
+preconditions:
+  - actor 持有有效 access_token
+  - 目标 notification.recipient_id == actor.id
+
+input:
+  cross_field_rules: []
+
+business_rules:
+  R1: notification 必须存在 → 否则 404 NOTIFICATION_NOT_FOUND
+  R2: notification.recipient_id == actor.id 否则 403 FORBIDDEN(不可标他人通知;**为防止枚举攻击,实际实现可以将"非己 notification"也返回 404**——v1 提案返回 403)
+  R3: read_at IS NULL → 设为 now()
+  R4: read_at 已非空 → 幂等返回 200(不改 read_at)
+
+side_effects:
+  - UPDATE notifications SET read_at = now() WHERE id=$id AND recipient_id=$actor_id AND read_at IS NULL
+  - 不写审计(读操作语义,频率高,避免日志膨胀)
+
+errors:
+  401: [{ code: UNAUTHENTICATED }]
+  403: [{ code: FORBIDDEN, when: R2 }]
+  404: [{ code: NOTIFICATION_NOT_FOUND, when: R1 }]
+
+idempotency:
+  is_idempotent: true
+  supports_idempotency_key: false
+  ttl: -
+concurrency:
+  strategy: optimistic_lock
+  note: UPDATE WHERE read_at IS NULL 自然防并发双写
+
+performance:
+  rate_limit: 120/min/user
+  timeout: 1s
+  slo: { p50: 20ms, p95: 80ms }
+
+security:
+  scopes: []
+  ownership_rule: actor.id == notification.recipient_id
+  pii_fields: []
+  audit: false
+
+observability:
+  log_fields: [actor_id, notification_id, was_changed, trace_id, request_id]
+  metrics: [notifications_mark_read_total{result, was_changed}]
+  trace_spans: [check_owner, update]
+
+test_cases:
+  happy_path:
+    - 标记未读通知 → 200,返回 Notification(read_at 非空)
+    - 标记已读通知 → 200(R4 幂等,read_at 不变)
+
+  validation: []
+
+  authorization:
+    - 无 token → 401
+    - 标记他人通知 → 403
+
+  business:
+    - notification 不存在 → 404
+    - notification.recipient_id != actor.id → 403
+
+  edge:
+    - 并发 2 次标记 → 仅一次写入(乐观锁)
+
+constraints:
+  layering:
+    - handler: handlers/notifications.py::mark_read
+    - service: services/notifications.py::mark_read
+    - repository: repositories/notifications.py
+
+context_files:
+  - openapi/openapi.yaml
+  - docs/domain/notification.md
+
+do_not_touch: [继承 CLAUDE.md]
+
+done_when:
+  - R1-R4 在代码均有 # R<n> 注释
+  - 5 类 test_cases 全过
+  - make backend-verify 全过

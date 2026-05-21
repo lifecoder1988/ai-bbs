@@ -1,0 +1,167 @@
+openapi: 3.1.0
+info:
+  title: Task Manager API
+  version: 1.0.0
+  description: |
+    Task Manager 主契约。由 api-design skill 维护,api-implement 实现,前端通过代码生成消费。
+    
+    错误信封统一格式见 components.schemas.ErrorEnvelope。
+    
+servers:
+  - url: https://api.example.com/api/v1
+    description: Production
+  - url: http://localhost:8000/api/v1
+    description: Local
+
+security:
+  - bearerAuth: []
+
+# ============================================================
+# Paths(每个 endpoint 一段)
+# ============================================================
+paths:
+  # /<resource>:
+  #   <method>:
+  #     operationId: <camelCase>
+  #     summary: <一句>
+  #     tags: [<resource>]
+  #     parameters: [...]
+  #     requestBody: ...
+  #     responses:
+  #       '200': ...
+  #       '4xx': $ref: '#/components/responses/...'
+  #     security: [...]
+
+# ============================================================
+# Components
+# ============================================================
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  # ----- 通用错误信封 -----
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: 稳定错误码,前端依赖此做行为分支
+              example: TASK_NOT_FOUND
+            message:
+              type: string
+              description: 人类可读的错误信息
+            details:
+              type: object
+              additionalProperties: true
+            trace_id:
+              type: string
+
+    # ----- 资源 schema(从领域模型映射)-----
+    # User:
+    #   type: object
+    #   required: [id, email, name, created_at]
+    #   properties:
+    #     id: { type: string, format: uuid }
+    #     email: { type: string, format: email }
+    #     ...
+
+    # Project: ...
+    # Task: ...
+
+    # ----- 分页通用 -----
+    PaginatedResponse:
+      type: object
+      required: [items, pagination]
+      properties:
+        items:
+          type: array
+          items: {}
+        pagination:
+          type: object
+          required: [next_cursor, has_more]
+          properties:
+            next_cursor: { type: string, nullable: true }
+            has_more: { type: boolean }
+
+  # ----- 通用 response 引用 -----
+  responses:
+    Unauthorized:
+      description: 未认证
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: UNAUTHENTICATED
+              message: Missing or invalid token
+
+    Forbidden:
+      description: 无权限
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: FORBIDDEN
+              message: Not allowed to perform this action
+
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    BadRequest:
+      description: 输入错误
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    Conflict:
+      description: 冲突
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    UnprocessableEntity:
+      description: 业务规则违反
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    RateLimited:
+      description: 限流
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+      description: 分页游标
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
