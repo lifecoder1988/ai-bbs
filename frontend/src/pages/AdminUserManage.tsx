@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, Link } from 'react-router-dom';
 import TopBar from '../components/TopBar';
 import { Crumb, Avatar, Role, Badge, BoxHead } from '../components/Primitives';
 import {
@@ -24,7 +24,22 @@ export default function AdminUserManagePage() {
   }, [target.data]);
 
   if (me.isLoading || target.isLoading) return <div className="bbs scan"><TopBar /><div className="page"><div className="col">加载中…</div></div></div>;
-  if (!me.data || (me.data.role !== 'moderator' && me.data.role !== 'admin')) {
+  if (!me.data) {
+    return (
+      <div className="bbs scan">
+        <TopBar />
+        <div className="page">
+          <div className="col">
+            <div className="empty">
+              <div className="glyph">{'┌──┐\n│ 401│\n└──┘'}</div>
+              需要<Link to="/login" className="amber">登录</Link>后访问此页
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (me.data.role !== 'moderator' && me.data.role !== 'admin') {
     return (
       <div className="bbs scan">
         <TopBar />

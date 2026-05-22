@@ -41,11 +41,12 @@ func (s *PostService) Create(ctx context.Context, rc httpx.RequestContext, threa
 	if rc.ActorID == "" {
 		return nil, apierr.Unauthenticated("Missing token")
 	}
-	// R1: active user
+	// R1: actor.status='active' AND deleted_at IS NULL 否则 403 ACCOUNT_DISABLED
 	actor, err := s.users.GetByID(ctx, rc.ActorID)
 	if err != nil || actor.Status != "active" || actor.DeletedAt.Valid {
 		return nil, apierr.New("ACCOUNT_DISABLED", 403, "Account disabled")
 	}
+	// R2: thread.deleted_at IS NULL → 否则 404 THREAD_NOT_FOUND
 	t, err := s.threads.GetByID(ctx, threadID)
 	if err == sql.ErrNoRows || (err == nil && t.DeletedAt.Valid) {
 		return nil, apierr.NotFound("THREAD_NOT_FOUND", "Thread not found")
@@ -101,11 +102,10 @@ func (s *PostService) Create(ctx context.Context, rc httpx.RequestContext, threa
 			})
 		}
 	}
-	// R5: @mention 解析,上限 10
+	// R5: @mention 解析,上限 10(领域 post I8;BR2:仅匹配 status=active 且未软删的 user)
 	mentions := parseMentions(req.Body, 10)
 	for _, mu := range mentions {
 		target, err := s.users.GetByUsername(ctx, mu)
-		// R5 / BR2: 仅匹配存在且 active 非软删
 		if err != nil || target.Status != "active" || target.DeletedAt.Valid || target.ID == rc.ActorID {
 			continue
 		}
@@ -115,8 +115,14 @@ func (s *PostService) Create(ctx context.Context, rc httpx.RequestContext, threa
 			Payload: map[string]any{"actor_username": actor.Username, "thread_title": t.Title},
 		})
 	}
+	// R8: created_by = actor.id(已在 p 构造时设置)
 
-	return s.toDTO(ctx, rc, p), nil
+	// re-read 取 DB 默认 timestamp
+	out, err := s.posts.GetByID(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	return s.toDTO(ctx, rc, out), nil
 }
 
 // ---------------- listThreadPosts ----------------
@@ -125,6 +131,7 @@ func (s *PostService) ListByThread(ctx context.Context, rc httpx.RequestContext,
 	if limit < 1 || limit > 50 {
 		limit = 20
 	}
+	// R1: thread 必须存在且 deleted_at IS NULL → 否则 404 THREAD_NOT_FOUND
 	t, err := s.threads.GetByID(ctx, threadID)
 	if err == sql.ErrNoRows || (err == nil && t.DeletedAt.Valid) {
 		return nil, apierr.NotFound("THREAD_NOT_FOUND", "Thread not found")
@@ -132,26 +139,31 @@ func (s *PostService) ListByThread(ctx context.Context, rc httpx.RequestContext,
 	if err != nil {
 		return nil, err
 	}
-	// R2/R3: draft/hidden thread 仅 author/mod/admin
+	// R2: thread.status='draft' 仅 author/mod/admin 可读 → 否则 404(D10 隐藏存在性)
+	// R3: thread.status='hidden' 同上
 	isAuthor := rc.ActorID != "" && t.CreatedBy == rc.ActorID
 	if (t.Status == "draft" || t.Status == "hidden") && !isAuthor && !canMod(rc.ActorRole) {
 		return nil, apierr.NotFound("THREAD_NOT_FOUND", "Thread not found")
 	}
+	// R5: 排序 created_at ASC, id ASC(repo ORDER BY)
 	ps, err := s.posts.ListByThread(ctx, threadID, limit)
 	if err != nil {
 		return nil, err
 	}
-	// R4: 对非授权者 mask hidden / 软删 post
+	// R4: 对每条 Post,if (hidden 或软删) 且非 author/mod/admin → body 占位"[已隐藏]/[已删除]"(toDTO 实现)
+	// R6: 嵌入 author = UserPublic;parent_preview 若 parent_post_id 非空且可读
 	items := make([]dto.Post, 0, len(ps))
 	for i := range ps {
 		items = append(items, *s.toDTO(ctx, rc, &ps[i]))
 	}
+	// R7: cursor 编码 (created_at, id),v1 未真分页
 	return &dto.Page[dto.Post]{Items: items, Pagination: dto.Pagination{HasMore: false}}, nil
 }
 
 // ---------------- getPost ----------------
 
 func (s *PostService) GetByID(ctx context.Context, rc httpx.RequestContext, id string) (*dto.Post, error) {
+	// R1: post 必须存在 → 否则 404 POST_NOT_FOUND
 	p, err := s.posts.GetByID(ctx, id)
 	if err == sql.ErrNoRows {
 		return nil, apierr.NotFound("POST_NOT_FOUND", "Post not found")
@@ -159,14 +171,18 @@ func (s *PostService) GetByID(ctx context.Context, rc httpx.RequestContext, id s
 	if err != nil {
 		return nil, err
 	}
+	// R2: 所属 thread.deleted_at IS NOT NULL → 404
 	t, err := s.threads.GetByID(ctx, p.ThreadID)
 	if err != nil || t.DeletedAt.Valid {
 		return nil, apierr.NotFound("POST_NOT_FOUND", "Post not found")
 	}
+	// R3: thread.status='draft' 或 'hidden' 且 actor 非 author/mod/admin → 404(隐藏存在性)
 	isAuthor := rc.ActorID != "" && t.CreatedBy == rc.ActorID
 	if (t.Status == "draft" || t.Status == "hidden") && !isAuthor && !canMod(rc.ActorRole) {
 		return nil, apierr.NotFound("POST_NOT_FOUND", "Post not found")
 	}
+	// R4: post.status='hidden' OR post.deleted_at 且非 author/mod/admin → body 占位(toDTO 实现)
+	// R5: 嵌入 author = UserPublic;parent_preview 若可读
 	return s.toDTO(ctx, rc, p), nil
 }
 
@@ -176,6 +192,7 @@ func (s *PostService) Update(ctx context.Context, rc httpx.RequestContext, id st
 	if rc.ActorID == "" {
 		return nil, apierr.Unauthenticated("Missing token")
 	}
+	// R2: post.deleted_at IS NULL → 否则 404
 	p, err := s.posts.GetByID(ctx, id)
 	if err == sql.ErrNoRows || (err == nil && p.DeletedAt.Valid) {
 		return nil, apierr.NotFound("POST_NOT_FOUND", "Post not found")
@@ -183,17 +200,20 @@ func (s *PostService) Update(ctx context.Context, rc httpx.RequestContext, id st
 	if err != nil {
 		return nil, err
 	}
-	// R1: 仅 author(mod/admin 也不行)
+	// R1: 仅 author(领域 I7:mod/admin 也不可改 body)
 	if p.CreatedBy != rc.ActorID {
 		return nil, apierr.Forbidden("Only author can edit")
 	}
+	// R3: actor.status='active' AND deleted_at IS NULL 否则 403 ACCOUNT_DISABLED
 	actor, err := s.users.GetByID(ctx, rc.ActorID)
 	if err != nil || actor.Status != "active" {
 		return nil, apierr.New("ACCOUNT_DISABLED", 403, "Account disabled")
 	}
+	// R4: 写入 updated_at = now()(MySQL ON UPDATE)
 	if err := s.posts.UpdateBody(ctx, id, req.Body); err != nil {
 		return nil, err
 	}
+	// R5: 编辑后**不**重新触发 @mention 通知(避免编辑刷屏;领域 post BR2)
 	_ = s.audit.Log(ctx, rc, audit.Entry{ActorID: rc.ActorID, TargetID: id, TargetType: "post", Action: "post.update", ChangedFields: []string{"body"}})
 	s.events.Publish(ctx, "post.updated", map[string]any{"post_id": id})
 	out, _ := s.posts.GetByID(ctx, id)
@@ -206,6 +226,7 @@ func (s *PostService) Hide(ctx context.Context, rc httpx.RequestContext, id stri
 	if rc.ActorID == "" {
 		return nil, apierr.Unauthenticated("Missing token")
 	}
+	// R2: post.deleted_at IS NULL → 404
 	p, err := s.posts.GetByID(ctx, id)
 	if err == sql.ErrNoRows || (err == nil && p.DeletedAt.Valid) {
 		return nil, apierr.NotFound("POST_NOT_FOUND", "Post not found")
@@ -213,10 +234,12 @@ func (s *PostService) Hide(ctx context.Context, rc httpx.RequestContext, id stri
 	if err != nil {
 		return nil, err
 	}
-	// R1: author or mod/admin
+	// R1: author 或 mod/admin
 	if p.CreatedBy != rc.ActorID && !canMod(rc.ActorRole) {
 		return nil, apierr.Forbidden("Not allowed")
 	}
+	// R3: visible → hidden(SetStatusFrom UPDATE WHERE status='visible' 自然幂等)
+	// R4: 已 hidden 幂等(changed=false 时跳过事件)
 	changed, err := s.posts.SetStatusFrom(ctx, id, "visible", "hidden")
 	if err != nil {
 		return nil, err
@@ -230,9 +253,11 @@ func (s *PostService) Hide(ctx context.Context, rc httpx.RequestContext, id stri
 }
 
 func (s *PostService) Unhide(ctx context.Context, rc httpx.RequestContext, id string) (*dto.Post, error) {
+	// R1: mod/admin(author 本人不可 unhide;与 hide 不对称,需经审核)
 	if !canMod(rc.ActorRole) {
 		return nil, apierr.Forbidden("Insufficient role")
 	}
+	// R2: post.deleted_at IS NULL → 404
 	p, err := s.posts.GetByID(ctx, id)
 	if err == sql.ErrNoRows || (err == nil && p.DeletedAt.Valid) {
 		return nil, apierr.NotFound("POST_NOT_FOUND", "Post not found")
@@ -240,6 +265,7 @@ func (s *PostService) Unhide(ctx context.Context, rc httpx.RequestContext, id st
 	if err != nil {
 		return nil, err
 	}
+	// R3: hidden → visible;R4: 已 visible 幂等(changed=false)
 	changed, err := s.posts.SetStatusFrom(ctx, id, "hidden", "visible")
 	if err != nil {
 		return nil, err
@@ -256,6 +282,7 @@ func (s *PostService) Delete(ctx context.Context, rc httpx.RequestContext, id st
 	if rc.ActorID == "" {
 		return nil, apierr.Unauthenticated("Missing token")
 	}
+	// R2: post.deleted_at IS NULL → 404
 	p, err := s.posts.GetByID(ctx, id)
 	if err == sql.ErrNoRows || (err == nil && p.DeletedAt.Valid) {
 		return nil, apierr.NotFound("POST_NOT_FOUND", "Post not found")
@@ -263,15 +290,18 @@ func (s *PostService) Delete(ctx context.Context, rc httpx.RequestContext, id st
 	if err != nil {
 		return nil, err
 	}
+	// R1: author 或 mod/admin
 	if p.CreatedBy != rc.ActorID && !canMod(rc.ActorRole) {
 		return nil, apierr.Forbidden("Not allowed")
 	}
+	// R3: 写入 deleted_at = now()
 	if err := s.posts.SoftDelete(ctx, id); err != nil {
 		return nil, err
 	}
-	// R4: thread.post_count - 1;R5: 重计算 last_post_at
+	// R4: thread.post_count - 1(异步);R5: 重计算 thread.last_post_at = MAX(created_at) 未软删 post
 	last, _ := s.posts.LastPostAt(ctx, p.ThreadID)
 	_ = s.threads.IncrementPostCount(ctx, p.ThreadID, -1, last)
+	// R6: 不级联清理 thread_tag / parent_post_id 关系(保留 quote 链与审计)
 	_ = s.audit.Log(ctx, rc, audit.Entry{ActorID: rc.ActorID, TargetID: id, TargetType: "post", Action: "post.delete"})
 	s.events.Publish(ctx, "post.deleted", map[string]any{"post_id": id, "thread_id": p.ThreadID})
 	out, _ := s.posts.GetByID(ctx, id)

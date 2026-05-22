@@ -87,6 +87,11 @@ func (s *AuthService) Register(ctx context.Context, rc httpx.RequestContext, req
 		}
 		return nil, err
 	}
+	// re-read 取 DB 默认 timestamp(CURRENT_TIMESTAMP)
+	u, err = s.users.GetByID(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
 
 	// R6: 颁发 access + refresh token,refresh_token 落库
 	tokens, err := s.issueTokens(ctx, rc, u)

@@ -174,8 +174,9 @@ CREATE TABLE notifications (
   updated_at      DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
 
   -- I6 去重:同 (recipient, type, target_id, actor_id, hour) 1h 窗口最多 1 条
-  -- MySQL 没有 EXPRESSION 索引直接 UNIQUE,用生成列 hour_bucket
-  hour_bucket BIGINT GENERATED ALWAYS AS (UNIX_TIMESTAMP(created_at) DIV 3600) VIRTUAL,
+  -- MySQL 禁止 UNIX_TIMESTAMP() 在 generated column(非确定性、依赖 session timezone)。
+  -- 改用 DATE_FORMAT 派生 YYYYMMDDHH(deterministic over DATETIME 值)。STORED 持久化以便用于 UNIQUE 索引。
+  hour_bucket BIGINT UNSIGNED GENERATED ALWAYS AS (CAST(DATE_FORMAT(created_at, '%Y%m%d%H') AS UNSIGNED)) STORED,
   UNIQUE KEY uk_notif_dedupe (recipient_id, type, target_id, actor_id, hour_bucket),
 
   KEY idx_notif_recipient_read (recipient_id, read_at, created_at),

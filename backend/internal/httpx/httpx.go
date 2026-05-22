@@ -5,13 +5,42 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/go-playground/validator/v10"
 	"github.com/google/uuid"
 
 	apierr "bbs/internal/errors"
 )
+
+// 共享 validator 实例(线程安全)。
+var defaultValidator = func() *validator.Validate {
+	v := validator.New(validator.WithRequiredStructEnabled())
+	// 自定义:username — 字母数字下划线
+	_ = v.RegisterValidation("username", func(fl validator.FieldLevel) bool {
+		s := fl.Field().String()
+		for _, r := range s {
+			if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') && r != '_' {
+				return false
+			}
+		}
+		return true
+	})
+	// 自定义:slug — 小写字母数字 + 连字符
+	_ = v.RegisterValidation("slug", func(fl validator.FieldLevel) bool {
+		s := fl.Field().String()
+		for _, r := range s {
+			if !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '-' {
+				return false
+			}
+		}
+		return true
+	})
+	return v
+}()
 
 type ctxKey string
 
@@ -97,27 +126,51 @@ func WriteJSON(w http.ResponseWriter, status int, body any) {
 	}
 }
 
-// WriteError 把 BusinessError 包成 ErrorEnvelope。
+// WriteError 把 BusinessError 包成 ErrorEnvelope。非 Business 错误记 ERROR 日志便于排查。
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	traceID := stringFrom(r.Context(), keyTraceID)
 	var be *apierr.BusinessError
 	if errors.As(err, &be) {
-		WriteJSON(w, be.Status, apierr.AsEnvelope(be, stringFrom(r.Context(), keyTraceID)))
+		WriteJSON(w, be.Status, apierr.AsEnvelope(be, traceID))
 		return
 	}
+	slog.ErrorContext(r.Context(), "internal_error",
+		slog.String("trace_id", traceID),
+		slog.String("path", r.URL.Path),
+		slog.String("method", r.Method),
+		slog.String("err", err.Error()),
+	)
 	WriteJSON(w, http.StatusInternalServerError, apierr.AsEnvelope(
 		apierr.New("INTERNAL", 500, "internal server error"),
-		stringFrom(r.Context(), keyTraceID),
+		traceID,
 	))
 }
 
 // DecodeJSON 解 body;严格(未知字段 → 400 INVALID_INPUT)。
+// 同时跑 validator/v10:DTO 上 `validate:"..."` tag 检查(min/max/oneof/email/uuid 等)→ 失败 400 INVALID_INPUT。
 func DecodeJSON(r *http.Request, out any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		return apierr.InvalidInput(err.Error())
 	}
+	if err := defaultValidator.Struct(out); err != nil {
+		return apierr.InvalidInput(formatValidationErr(err))
+	}
 	return nil
+}
+
+// formatValidationErr 把 validator 错误转成简短可读消息。
+func formatValidationErr(err error) string {
+	var verrs validator.ValidationErrors
+	if !errors.As(err, &verrs) {
+		return err.Error()
+	}
+	parts := make([]string, 0, len(verrs))
+	for _, ve := range verrs {
+		parts = append(parts, fmt.Sprintf("%s: %s", ve.Field(), ve.Tag()))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // ParseBearer 取 access_token 字符串。

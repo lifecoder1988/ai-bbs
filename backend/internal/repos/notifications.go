@@ -16,9 +16,12 @@ type NotificationRepo struct{ db *sqlx.DB }
 
 func NewNotificationRepo(db *sqlx.DB) *NotificationRepo { return &NotificationRepo{db: db} }
 
+// 显式列名:避免 SELECT * 命中生成列 hour_bucket(struct 没此字段)
+const notifCols = `id, recipient_id, actor_id, type, target_type, target_id, payload, read_at, created_at, updated_at`
+
 func (r *NotificationRepo) GetByID(ctx context.Context, id string) (*models.Notification, error) {
 	var n models.Notification
-	err := r.db.GetContext(ctx, &n, `SELECT * FROM notifications WHERE id = ?`, id)
+	err := r.db.GetContext(ctx, &n, `SELECT `+notifCols+` FROM notifications WHERE id = ?`, id)
 	return &n, err
 }
 
@@ -44,7 +47,7 @@ func (r *NotificationRepo) Insert(ctx context.Context, n *models.Notification) e
 }
 
 func (r *NotificationRepo) ListForUser(ctx context.Context, userID string, onlyUnread bool, limit int) ([]models.Notification, error) {
-	q := `SELECT * FROM notifications WHERE recipient_id = ?`
+	q := `SELECT ` + notifCols + ` FROM notifications WHERE recipient_id = ?`
 	args := []any{userID}
 	if onlyUnread {
 		q += ` AND read_at IS NULL`

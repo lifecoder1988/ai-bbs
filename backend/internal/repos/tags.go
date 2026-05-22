@@ -14,15 +14,18 @@ type TagRepo struct{ db *sqlx.DB }
 
 func NewTagRepo(db *sqlx.DB) *TagRepo { return &TagRepo{db: db} }
 
+// 显式列名:避免 SELECT * 命中生成列 slug_active(struct 没此字段,sqlx 会 missing destination 报错)
+const tagCols = `id, slug, name, description, usage_count, created_at, updated_at, created_by, deleted_at`
+
 func (r *TagRepo) GetByID(ctx context.Context, id string) (*models.Tag, error) {
 	var t models.Tag
-	err := r.db.GetContext(ctx, &t, `SELECT * FROM tags WHERE id = ?`, id)
+	err := r.db.GetContext(ctx, &t, `SELECT `+tagCols+` FROM tags WHERE id = ?`, id)
 	return &t, err
 }
 
 func (r *TagRepo) GetBySlugActive(ctx context.Context, slug string) (*models.Tag, error) {
 	var t models.Tag
-	err := r.db.GetContext(ctx, &t, `SELECT * FROM tags WHERE slug = ? AND deleted_at IS NULL`, slug)
+	err := r.db.GetContext(ctx, &t, `SELECT `+tagCols+` FROM tags WHERE slug = ? AND deleted_at IS NULL`, slug)
 	return &t, err
 }
 
@@ -72,7 +75,7 @@ func (r *TagRepo) IncrementUsage(ctx context.Context, id string, delta int64) er
 }
 
 func (r *TagRepo) List(ctx context.Context, sortBy, q string, limit int) ([]models.Tag, error) {
-	query := `SELECT * FROM tags WHERE deleted_at IS NULL`
+	query := `SELECT ` + tagCols + ` FROM tags WHERE deleted_at IS NULL`
 	args := []any{}
 	if q != "" {
 		esc := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(strings.ToLower(q))
@@ -132,7 +135,9 @@ func (r *TagRepo) ListTagsOfThreads(ctx context.Context, threadIDs []string) (ma
 		return out, nil
 	}
 	q, args, err := sqlx.In(
-		`SELECT tt.thread_id AS thread_id, t.* FROM thread_tags tt
+		`SELECT tt.thread_id AS thread_id,
+		        t.id, t.slug, t.name, t.description, t.usage_count, t.created_at, t.updated_at, t.created_by, t.deleted_at
+		 FROM thread_tags tt
 		 JOIN tags t ON t.id = tt.tag_id
 		 WHERE tt.thread_id IN (?) AND t.deleted_at IS NULL`,
 		threadIDs,

@@ -1,9 +1,17 @@
-// Thin fetch wrapper. MSW 在 dev 拦截这里发出的所有 /api/v1 请求。
+// Thin fetch wrapper. dev 模式下,VITE_USE_MOCK=true 时 MSW 在客户端拦截;
+// 否则走 VITE_API_BASE_URL(真后端 http://localhost:8000/api/v1)。
 import type { ErrorEnvelope } from './types';
 
-export const API_BASE = '/api/v1';
+export const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '/api/v1';
 
 let _accessToken: string | null = null;
+
+// 启动时从 localStorage 恢复 token(刷新不丢登录态)。
+// authInit 由 main.tsx 在 App 挂载前调用,确保 React Query 第一次发请求时 access_token 已就绪。
+export function authInit() {
+  const t = localStorage.getItem('access_token');
+  if (t) _accessToken = t;
+}
 export function setAccessToken(token: string | null) {
   _accessToken = token;
 }

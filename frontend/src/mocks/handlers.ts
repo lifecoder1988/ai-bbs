@@ -14,14 +14,15 @@ import type {
 } from '../api/types';
 import {
   users, boards, threads, posts, tags, threadTags, notifications,
-  refreshTokens, currentUser, mockState, toPublic, tagsOfThread, userById, uid,
+  refreshTokens, mockState, toPublic, tagsOfThread, userById, uid,
 } from './seeds';
 
 // ----- 工具 -----
 
 const API = '/api/v1';
 
-function err(status: number, code: string, message: string): HttpResponse {
+// 返回 Response(MSW resolver 接受任何 Response);避免泛型类型不一致传染到调用处。
+function err(status: number, code: string, message: string): Response {
   return HttpResponse.json<ErrorEnvelope>(
     { error: { code, message, trace_id: uid('tr').slice(0, 16) } },
     { status }
@@ -36,21 +37,20 @@ function getAuthedUser(req: Request): UserPrivate | null {
   return null;
 }
 
-function requireAuth(req: Request): UserPrivate | HttpResponse {
+function requireAuth(req: Request): UserPrivate | Response {
   const u = getAuthedUser(req);
   if (!u) return err(401, 'UNAUTHENTICATED', 'Missing or invalid token');
   if (u.deleted_at) return err(401, 'UNAUTHENTICATED', 'Account deleted');
   return u;
 }
 
-function requireRole(req: Request, allowed: Array<UserPrivate['role']>) {
+function requireRole(req: Request, allowed: Array<UserPrivate['role']>): UserPrivate | Response {
   const u = requireAuth(req);
-  if (u instanceof HttpResponse) return u;
+  if (u instanceof Response) return u;
   if (!allowed.includes(u.role)) return err(403, 'FORBIDDEN', 'Insufficient role');
   return u;
 }
 
-const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]/g, '-');
 const okThread = (t: Thread): Thread => ({
   ...t,
   author: t.created_by ? (() => { const u = userById(t.created_by); return u ? toPublic(u) : undefined; })() : undefined,
@@ -174,7 +174,7 @@ const authHandlers = [
   // logoutUser
   http.post(`${API}/auth/logout`, async ({ request }) => {
     const u = requireAuth(request);
-    if (u instanceof HttpResponse) return u;
+    if (u instanceof Response) return u;
     const body = (await request.json()) as { refresh_token: string };
     const rec = refreshTokens.get(body.refresh_token);
     if (rec && rec.user_id !== u.id) return err(401, 'UNAUTHENTICATED', 'Token mismatch');
@@ -191,14 +191,14 @@ const userHandlers = [
   // getMe
   http.get(`${API}/users/me`, async ({ request }) => {
     const u = requireAuth(request);
-    if (u instanceof HttpResponse) return u;
+    if (u instanceof Response) return u;
     return HttpResponse.json<UserPrivate>(u);
   }),
 
   // updateMe
   http.patch(`${API}/users/me`, async ({ request }) => {
     const u = requireAuth(request);
-    if (u instanceof HttpResponse) return u;
+    if (u instanceof Response) return u;
     if (u.status !== 'active') return err(403, 'ACCOUNT_DISABLED', 'Account disabled');
     const body = (await request.json()) as Partial<Pick<UserPrivate, 'display_name' | 'avatar_url' | 'bio'>>;
     if (Object.keys(body).length === 0) return err(400, 'INVALID_INPUT', 'Empty body');
@@ -218,7 +218,7 @@ const userHandlers = [
   // deleteMe
   http.delete(`${API}/users/me`, async ({ request }) => {
     const u = requireAuth(request);
-    if (u instanceof HttpResponse) return u;
+    if (u instanceof Response) return u;
     const body = (await request.json()) as { password: string };
     if (!body.password) return err(400, 'INVALID_INPUT', 'Password required');
     // R2: 最后一个 active admin 保护
@@ -272,7 +272,7 @@ const userHandlers = [
   // setUserStatus — PUT /admin/users/{id}/status
   http.put(`${API}/admin/users/:id/status`, async ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const target = users.find((u) => u.id === params.id);
     if (!target || target.deleted_at) return err(404, 'USER_NOT_FOUND', 'User not found');
     if (target.id === actor.id) return err(403, 'SELF_TARGET_NOT_ALLOWED', 'Cannot target self');
@@ -290,7 +290,7 @@ const userHandlers = [
   // setUserRole — PUT /admin/users/{id}/role
   http.put(`${API}/admin/users/:id/role`, async ({ request, params }) => {
     const actor = requireRole(request, ['admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const target = users.find((u) => u.id === params.id);
     if (!target || target.deleted_at) return err(404, 'USER_NOT_FOUND', 'User not found');
     if (target.id === actor.id) return err(403, 'SELF_TARGET_NOT_ALLOWED', 'Cannot change own role');
@@ -327,7 +327,7 @@ const boardHandlers = [
   // createBoard
   http.post(`${API}/boards`, async ({ request }) => {
     const actor = requireRole(request, ['admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const body = (await request.json()) as { slug: string; name: string; description?: string; sort_order?: number };
     if (!body.slug || !/^[a-z0-9-]+$/.test(body.slug) || body.slug.length < 3 || body.slug.length > 32)
       return err(400, 'INVALID_INPUT', 'Invalid slug');
@@ -360,7 +360,7 @@ const boardHandlers = [
   // updateBoard
   http.patch(`${API}/boards/:id`, async ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const b = boards.find((x) => x.id === params.id && !x.deleted_at);
     if (!b) return err(404, 'BOARD_NOT_FOUND', 'Board not found');
     const body = (await request.json()) as { name?: string; description?: string | null; sort_order?: number };
@@ -377,7 +377,7 @@ const boardHandlers = [
   // deleteBoard
   http.delete(`${API}/boards/:id`, ({ request, params }) => {
     const actor = requireRole(request, ['admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const b = boards.find((x) => x.id === params.id && !x.deleted_at);
     if (!b) return err(404, 'BOARD_NOT_FOUND', 'Board not found');
     b.deleted_at = new Date().toISOString();
@@ -387,7 +387,7 @@ const boardHandlers = [
   // archiveBoard
   http.post(`${API}/boards/:id/archive`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const b = boards.find((x) => x.id === params.id && !x.deleted_at);
     if (!b) return err(404, 'BOARD_NOT_FOUND', 'Board not found');
     b.is_archived = true;
@@ -398,7 +398,7 @@ const boardHandlers = [
   // unarchiveBoard
   http.post(`${API}/boards/:id/unarchive`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const b = boards.find((x) => x.id === params.id && !x.deleted_at);
     if (!b) return err(404, 'BOARD_NOT_FOUND', 'Board not found');
     b.is_archived = false;
@@ -424,7 +424,7 @@ const threadHandlers = [
   // createThread
   http.post(`${API}/boards/:slug/threads`, async ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     if (actor.status !== 'active') return err(403, 'ACCOUNT_DISABLED', 'Account disabled');
     const board = boards.find((b) => b.slug === params.slug && !b.deleted_at);
     if (!board) return err(404, 'BOARD_NOT_FOUND', 'Board not found');
@@ -486,7 +486,7 @@ const threadHandlers = [
   // listMyThreads — 注意:必须放在 /threads/:id 之前,但用 /users/me/threads 路径不会冲突
   http.get(`${API}/users/me/threads`, ({ request }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const url = new URL(request.url);
     const statusFilter = url.searchParams.get('status') as ThreadStatus | null;
     const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '20', 10) || 20, 50);
@@ -515,7 +515,7 @@ const threadHandlers = [
   // updateThread
   http.patch(`${API}/threads/:id`, async ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     const isAuthor = t.created_by === actor.id;
@@ -538,7 +538,7 @@ const threadHandlers = [
   // deleteThread
   http.delete(`${API}/threads/:id`, ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     const isAuthor = t.created_by === actor.id;
@@ -556,7 +556,7 @@ const threadHandlers = [
   // publishThread
   http.post(`${API}/threads/:id/publish`, ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     if (t.created_by !== actor.id) return err(403, 'FORBIDDEN', 'Only author can publish');
@@ -573,7 +573,7 @@ const threadHandlers = [
   // lockThread
   http.post(`${API}/threads/:id/lock`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     if (t.status === 'locked') return HttpResponse.json<Thread>(okThread(t));
@@ -586,7 +586,7 @@ const threadHandlers = [
   // unlockThread
   http.post(`${API}/threads/:id/unlock`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     if (t.status === 'open') return HttpResponse.json<Thread>(okThread(t));
@@ -599,7 +599,7 @@ const threadHandlers = [
   // hideThread
   http.post(`${API}/threads/:id/hide`, ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     const isAuthor = t.created_by === actor.id;
@@ -616,7 +616,7 @@ const threadHandlers = [
   // unhideThread
   http.post(`${API}/threads/:id/unhide`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     if (t.status === 'open') return HttpResponse.json<Thread>(okThread(t));
@@ -629,7 +629,7 @@ const threadHandlers = [
   // pinThread
   http.post(`${API}/threads/:id/pin`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     if (t.status !== 'open') return err(422, 'ILLEGAL_PIN_STATE', 'Only open threads can be pinned');
@@ -641,7 +641,7 @@ const threadHandlers = [
   // unpinThread
   http.post(`${API}/threads/:id/unpin`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     t.is_pinned = false;
@@ -652,7 +652,7 @@ const threadHandlers = [
   // attachThreadTag
   http.post(`${API}/threads/:id/tags`, async ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     const isAuthor = t.created_by === actor.id;
@@ -675,7 +675,7 @@ const threadHandlers = [
   // detachThreadTag
   http.delete(`${API}/threads/:id/tags/:tag_id`, ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
     const isAuthor = t.created_by === actor.id;
@@ -699,7 +699,7 @@ const postHandlers = [
   // createPost
   http.post(`${API}/threads/:id/posts`, async ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     if (actor.status !== 'active') return err(403, 'ACCOUNT_DISABLED', 'Account disabled');
     const t = threads.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'THREAD_NOT_FOUND', 'Thread not found');
@@ -763,7 +763,7 @@ const postHandlers = [
   // updatePost
   http.patch(`${API}/posts/:id`, async ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const p = posts.find((x) => x.id === params.id && !x.deleted_at);
     if (!p) return err(404, 'POST_NOT_FOUND', 'Post not found');
     if (p.created_by !== actor.id) return err(403, 'FORBIDDEN', 'Only author can edit');
@@ -778,7 +778,7 @@ const postHandlers = [
   // hidePost
   http.post(`${API}/posts/:id/hide`, ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const p = posts.find((x) => x.id === params.id && !x.deleted_at);
     if (!p) return err(404, 'POST_NOT_FOUND', 'Post not found');
     const isAuthor = p.created_by === actor.id;
@@ -792,7 +792,7 @@ const postHandlers = [
   // unhidePost
   http.post(`${API}/posts/:id/unhide`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const p = posts.find((x) => x.id === params.id && !x.deleted_at);
     if (!p) return err(404, 'POST_NOT_FOUND', 'Post not found');
     p.status = 'visible';
@@ -803,7 +803,7 @@ const postHandlers = [
   // deletePost
   http.delete(`${API}/posts/:id`, ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const p = posts.find((x) => x.id === params.id && !x.deleted_at);
     if (!p) return err(404, 'POST_NOT_FOUND', 'Post not found');
     const isAuthor = p.created_by === actor.id;
@@ -843,7 +843,7 @@ const tagHandlers = [
   // createTag
   http.post(`${API}/tags`, async ({ request }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     if (actor.status !== 'active') return err(403, 'ACCOUNT_DISABLED', 'Account disabled');
     const body = (await request.json()) as { slug: string; name: string; description?: string };
     if (!body.slug || !/^[a-z0-9-]+$/.test(body.slug) || body.slug.length < 2 || body.slug.length > 32)
@@ -875,7 +875,7 @@ const tagHandlers = [
   // updateTag
   http.patch(`${API}/tags/:id`, async ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = tags.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'TAG_NOT_FOUND', 'Tag not found');
     const body = (await request.json()) as { name?: string; description?: string | null };
@@ -891,7 +891,7 @@ const tagHandlers = [
   // deleteTag
   http.delete(`${API}/tags/:id`, ({ request, params }) => {
     const actor = requireRole(request, ['moderator', 'admin']);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const t = tags.find((x) => x.id === params.id && !x.deleted_at);
     if (!t) return err(404, 'TAG_NOT_FOUND', 'Tag not found');
     t.deleted_at = new Date().toISOString();
@@ -926,7 +926,7 @@ const notificationHandlers = [
   // listNotifications
   http.get(`${API}/notifications`, ({ request }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const url = new URL(request.url);
     const onlyUnread = url.searchParams.get('only_unread') === 'true';
     const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '20', 10) || 20, 50);
@@ -950,7 +950,7 @@ const notificationHandlers = [
   // getUnreadNotificationCount
   http.get(`${API}/notifications/unread-count`, ({ request }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const unread_count = notifications.filter((n) => n.recipient_id === actor.id && !n.read_at).length;
     return HttpResponse.json({ unread_count });
   }),
@@ -958,7 +958,7 @@ const notificationHandlers = [
   // markNotificationRead
   http.post(`${API}/notifications/:id/read`, ({ request, params }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const n = notifications.find((x) => x.id === params.id);
     if (!n) return err(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found');
     if (n.recipient_id !== actor.id) return err(403, 'FORBIDDEN', 'Not your notification');
@@ -969,7 +969,7 @@ const notificationHandlers = [
   // markAllNotificationsRead
   http.post(`${API}/notifications/read-all`, ({ request }) => {
     const actor = requireAuth(request);
-    if (actor instanceof HttpResponse) return actor;
+    if (actor instanceof Response) return actor;
     const now = new Date().toISOString();
     let marked = 0;
     for (const n of notifications) {

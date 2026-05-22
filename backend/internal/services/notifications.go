@@ -80,11 +80,14 @@ func (s *NotificationService) List(ctx context.Context, rc httpx.RequestContext,
 	if limit < 1 || limit > 50 {
 		limit = 20
 	}
+	// R1: 仅返回 recipient_id = actor.id
+	// R2: 软删/banned actor 由 MaybeAuth middleware 拦截在 401(不会到达此处);R3: 排序 read_at NULLS FIRST → created_at DESC(repo 实现)
+	// R4: only_unread=true 时再过滤 read_at IS NULL(repo 参数)
 	ns, err := s.notif.ListForUser(ctx, rc.ActorID, onlyUnread, limit)
 	if err != nil {
 		return nil, err
 	}
-	// 嵌入 actor
+	// R5: 嵌入 actor = UserPublic;payload 直接返回 jsonb
 	out := make([]dto.Notification, 0, len(ns))
 	for i := range ns {
 		n := &ns[i]
@@ -110,6 +113,7 @@ func (s *NotificationService) List(ctx context.Context, rc httpx.RequestContext,
 		}
 		out = append(out, d)
 	}
+	// R6: cursor 编码留 v1.1(目前一次性返回,has_more=false)
 	return &dto.Page[dto.Notification]{Items: out, Pagination: dto.Pagination{HasMore: false}}, nil
 }
 
@@ -119,6 +123,9 @@ func (s *NotificationService) UnreadCount(ctx context.Context, rc httpx.RequestC
 	if rc.ActorID == "" {
 		return 0, apierr.Unauthenticated("Missing token")
 	}
+	// R1: 仅返回 recipient_id = actor.id AND read_at IS NULL 的计数
+	// R2: 不截断(大量未读由前端"99+"展示)
+	// R3: 短期缓存(eventual consistency)由调用层决定,本 service 直读 DB
 	return s.notif.CountUnread(ctx, rc.ActorID)
 }
 
@@ -128,6 +135,7 @@ func (s *NotificationService) MarkRead(ctx context.Context, rc httpx.RequestCont
 	if rc.ActorID == "" {
 		return nil, apierr.Unauthenticated("Missing token")
 	}
+	// R1: notification 必须存在
 	n, err := s.notif.GetByID(ctx, id)
 	if err == sql.ErrNoRows {
 		return nil, apierr.NotFound("NOTIFICATION_NOT_FOUND", "Notification not found")
@@ -135,9 +143,11 @@ func (s *NotificationService) MarkRead(ctx context.Context, rc httpx.RequestCont
 	if err != nil {
 		return nil, err
 	}
+	// R2: 必须是收件人(v1 提案返回 403;实现层防枚举可改为 404)
 	if n.RecipientID != rc.ActorID {
 		return nil, apierr.Forbidden("Not your notification")
 	}
+	// R3: read_at IS NULL → now();R4: 已读则幂等(UPDATE WHERE read_at IS NULL 自然防双写)
 	_, _ = s.notif.MarkRead(ctx, id, rc.ActorID)
 	n, _ = s.notif.GetByID(ctx, id)
 	return s.toDTO(ctx, n), nil
@@ -149,6 +159,9 @@ func (s *NotificationService) MarkAllRead(ctx context.Context, rc httpx.RequestC
 	if rc.ActorID == "" {
 		return 0, apierr.Unauthenticated("Missing token")
 	}
+	// R1: 仅影响 recipient_id = actor.id AND read_at IS NULL
+	// R2: 一律 read_at = now()
+	// R3: 返回 marked_count = 实际更新行数(幂等:无未读时返回 0)
 	n, err := s.notif.MarkAllRead(ctx, rc.ActorID)
 	if err != nil {
 		return 0, err

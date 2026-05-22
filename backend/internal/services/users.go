@@ -43,10 +43,11 @@ func NewUser(u *repos.UserRepo, t *repos.RefreshTokenRepo, th *repos.ThreadRepo,
 // ---------------- getMe ----------------
 
 func (s *UserService) GetMe(ctx context.Context, rc httpx.RequestContext) (*dto.UserPrivate, error) {
-	// R1: 仅返回 actor.id;R2: 软删用户 token 失效拦截
+	// R1: 仅返回 actor.id 对应的用户(不可通过 query 切换他人)
 	if rc.ActorID == "" {
 		return nil, apierr.Unauthenticated("Missing token")
 	}
+	// R2: 软删的 user(deleted_at IS NOT NULL)即使 access_token 仍有效也返回 401
 	u, err := s.users.GetByID(ctx, rc.ActorID)
 	if err == sql.ErrNoRows || (err == nil && u.DeletedAt.Valid) {
 		return nil, apierr.Unauthenticated("Account deleted")
@@ -54,7 +55,7 @@ func (s *UserService) GetMe(ctx context.Context, rc httpx.RequestContext) (*dto.
 	if err != nil {
 		return nil, err
 	}
-	// R3: banned/suspended 也允许看自己
+	// R3: banned/suspended 也允许看自己(便于看到状态原因)
 	priv := dto.ToUserPrivate(u)
 	return &priv, nil
 }
@@ -121,10 +122,13 @@ func (s *UserService) GetByUsername(ctx context.Context, username string) (*dto.
 	if err != nil {
 		return nil, err
 	}
-	// R1: 软删 → 404;R2: banned → 404;R3: suspended → 200
+	// R1: 软删 user(deleted_at IS NOT NULL)→ 404(身份冻结但主页不展示)
+	// R2: banned user → 404(运营隐藏)
 	if u.DeletedAt.Valid || u.Status == "banned" {
 		return nil, apierr.NotFound("USER_NOT_FOUND", "User not found")
 	}
+	// R3: suspended user → 200(暂时禁言但主页公开)
+	// R4: 仅返回 UserPublic 字段集合(不含 email / status / last_login_at — DTO 自动过滤)
 	pub := dto.ToUserPublic(u)
 	return &pub, nil
 }
@@ -176,7 +180,10 @@ func (s *UserService) MentionLookup(ctx context.Context, q string, limit int) ([
 	if limit < 1 || limit > 10 {
 		limit = 10
 	}
-	// R1/R2/R3/R5: 仅 active 且未软删,前缀匹配,转义 % _,字典序,上限 limit
+	// R1: 仅返回 status='active' AND deleted_at IS NULL 的 User(领域 X-BR5)
+	// R2: 按 username 前缀匹配(SQL: username ILIKE '<q>%'),不做全文检索
+	// R3: 按 username 字典序升序返回,上限 limit(repo ORDER BY + LIMIT)
+	// R5: q 中包含 % / _ 必须先转义(repo strings.NewReplacer)
 	users, err := s.users.MentionLookup(ctx, q, limit)
 	if err != nil {
 		return nil, err
@@ -185,7 +192,7 @@ func (s *UserService) MentionLookup(ctx context.Context, q string, limit int) ([
 	for i := range users {
 		out = append(out, dto.ToUserPublic(&users[i]))
 	}
-	// R4: 0 命中也返回 200 + []
+	// R4: 即使 q 命中 0 条也返回 200 + 空数组,不 404
 	return out, nil
 }
 
@@ -195,10 +202,11 @@ func (s *UserService) SetStatus(ctx context.Context, rc httpx.RequestContext, ta
 	if rc.ActorID == "" {
 		return nil, apierr.Unauthenticated("Missing token")
 	}
-	// R1: actor.role IN (mod, admin)
+	// R1: actor.role IN ('moderator','admin') 否则 403 FORBIDDEN
 	if rc.ActorRole != "moderator" && rc.ActorRole != "admin" {
 		return nil, apierr.Forbidden("Insufficient role")
 	}
+	// R2: target user 必须未软删 → 否则 404 USER_NOT_FOUND
 	target, err := s.users.GetByID(ctx, targetID)
 	if err == sql.ErrNoRows || (err == nil && target.DeletedAt.Valid) {
 		return nil, apierr.NotFound("USER_NOT_FOUND", "User not found")
@@ -206,11 +214,11 @@ func (s *UserService) SetStatus(ctx context.Context, rc httpx.RequestContext, ta
 	if err != nil {
 		return nil, err
 	}
-	// R3: 不可对自己
+	// R3: actor 不可对自己 setStatus → 403 SELF_TARGET_NOT_ALLOWED
 	if target.ID == rc.ActorID {
 		return nil, apierr.New("SELF_TARGET_NOT_ALLOWED", 403, "Cannot target self")
 	}
-	// R4: moderator 不可对 mod/admin
+	// R4: moderator 不能改 admin / moderator 的 status;admin 可改任何人 → 403 FORBIDDEN
 	if rc.ActorRole == "moderator" && (target.Role == "moderator" || target.Role == "admin") {
 		return nil, apierr.Forbidden("Moderator cannot moderate mod/admin")
 	}
@@ -254,6 +262,7 @@ func (s *UserService) SetRole(ctx context.Context, rc httpx.RequestContext, targ
 	if rc.ActorRole != "admin" {
 		return nil, apierr.Forbidden("Admin only")
 	}
+	// R2: target user 必须未软删 → 否则 404 USER_NOT_FOUND
 	target, err := s.users.GetByID(ctx, targetID)
 	if err == sql.ErrNoRows || (err == nil && target.DeletedAt.Valid) {
 		return nil, apierr.NotFound("USER_NOT_FOUND", "User not found")
@@ -303,7 +312,7 @@ func (s *UserService) ListUserThreads(ctx context.Context, username string, limi
 	if limit < 1 || limit > 50 {
 		limit = 20
 	}
-	// R1: target 存在,deleted_at IS NULL AND status != 'banned'
+	// R1: target 存在,deleted_at IS NULL → 否则 404 USER_NOT_FOUND
 	target, err := s.users.GetByUsername(ctx, username)
 	if err == sql.ErrNoRows {
 		return nil, apierr.NotFound("USER_NOT_FOUND", "User not found")
@@ -311,14 +320,19 @@ func (s *UserService) ListUserThreads(ctx context.Context, username string, limi
 	if err != nil {
 		return nil, err
 	}
+	// R1 续:banned 用户视为不存在(与 getUserByUsername 一致)
 	if target.DeletedAt.Valid || target.Status == "banned" {
 		return nil, apierr.NotFound("USER_NOT_FOUND", "User not found")
 	}
-	// R2/R3: 仅 open|locked,排除 draft/hidden/软删;R4: 按 created_at DESC
+	// R2: 仅返回 thread.created_by = target.id AND deleted_at IS NULL AND status IN ('open','locked')(repo 实现)
+	// R3: 排除 draft / hidden(即使是看自己;查 draft 走 listMyThreads)
+	// R4: 排序 created_at DESC, id DESC(repo ORDER BY)
+	// R7: 即使调用者是 target user 本人,本端点也不返回 draft / hidden
 	ts, err := s.threads.ListByUser(ctx, target.ID, limit)
 	if err != nil {
 		return nil, err
 	}
+	// R5: 返回 ThreadSummary;author = target user(嵌入,省 N+1)
 	pub := dto.ToUserPublic(target)
 	out := make([]dto.ThreadSummary, 0, len(ts))
 	for i := range ts {
@@ -330,6 +344,7 @@ func (s *UserService) ListUserThreads(ctx context.Context, username string, limi
 			Author: &pub,
 		})
 	}
+	// R6: cursor 编码 (created_at, id),v1 未真分页 → has_more=false
 	return &dto.Page[dto.ThreadSummary]{Items: out, Pagination: dto.Pagination{HasMore: false}}, nil
 }
 

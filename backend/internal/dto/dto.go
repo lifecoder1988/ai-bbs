@@ -64,7 +64,7 @@ func ToUserPrivate(u *models.User) UserPrivate {
 }
 
 type RegisterRequest struct {
-	Username    string `json:"username" validate:"required,min=3,max=32"`
+	Username    string `json:"username" validate:"required,min=3,max=32,username"`
 	Email       string `json:"email" validate:"required,email"`
 	Password    string `json:"password" validate:"required,min=8,max=128"`
 	DisplayName string `json:"display_name,omitempty" validate:"omitempty,min=1,max=50"`
@@ -140,7 +140,7 @@ func ToBoard(b *models.Board) Board {
 }
 
 type CreateBoardRequest struct {
-	Slug        string `json:"slug" validate:"required,min=3,max=32"`
+	Slug        string `json:"slug" validate:"required,min=3,max=32,slug"`
 	Name        string `json:"name" validate:"required,min=1,max=50"`
 	Description string `json:"description,omitempty" validate:"omitempty,max=500"`
 	SortOrder   int    `json:"sort_order,omitempty"`
@@ -262,7 +262,7 @@ func ToTag(t *models.Tag) Tag {
 }
 
 type CreateTagRequest struct {
-	Slug        string `json:"slug" validate:"required,min=2,max=32"`
+	Slug        string `json:"slug" validate:"required,min=2,max=32,slug"`
 	Name        string `json:"name" validate:"required,min=1,max=50"`
 	Description string `json:"description,omitempty" validate:"max=200"`
 }

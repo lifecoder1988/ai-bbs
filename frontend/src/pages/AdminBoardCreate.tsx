@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import TopBar from '../components/TopBar';
 import { Crumb } from '../components/Primitives';
 import Modal from '../components/Modal';
@@ -16,7 +16,25 @@ export default function AdminBoardCreatePage() {
   const [sortOrder, setSortOrder] = useState('0');
   const [errMsg, setErr] = useState<string | null>(null);
 
-  if (me.data && me.data.role !== 'admin') {
+  if (me.isLoading) {
+    return <div className="bbs scan"><TopBar /><div className="page"><div className="col">加载中…</div></div></div>;
+  }
+  if (!me.data) {
+    return (
+      <div className="bbs scan">
+        <TopBar />
+        <div className="page">
+          <div className="col">
+            <div className="empty">
+              <div className="glyph">{'┌──┐\n│ 401│\n└──┘'}</div>
+              需要<Link to="/login" className="amber">登录</Link>后访问此页
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (me.data.role !== 'admin') {
     return (
       <div className="bbs scan">
         <TopBar />
